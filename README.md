@@ -195,6 +195,57 @@ keeping it constant means a new stub binding recompiles a few files instead of a
   driver leaves that input's mix gates and volume at zero; it is passed straight to the output in that case.
   `PS2X_SPU2_STRICT_ADMA=1` turns that off.
 
+- `0030-host-movie-playback.patch`: FMV. The game's CRI Sofdec movies (MPEG-2 + ADX in `IMAGE.AFS`,
+  entries 1196-1234) are decoded on the host with FFmpeg (`ps2_host_movie.cpp`, custom AVIO reading straight
+  from the AFS entry, decoder thread, frame and audio queues) and presented by the run loop. Adds an overlay
+  override registry (`ps2_overlay_overrides.h`, `ps2xRegisterOverlayOverride`) so overlay functions can be
+  replaced by host code; `mwPlyStartAfs`, `MwSfdGetStat` (reports PLAYEND when the movie ends) and
+  `MwSfdStop` are overridden. Any button skips a movie. `PS2X_NO_HOST_MOVIES=1` turns it off.
+- `0031-gs-frame-dump-hotkey.patch` (debug): F9 writes every GS draw of the next frame to `gs_frame_dump.txt`.
+- `0032-f10-memory-snapshot.patch` (debug): F10 writes RDRAM, scratchpad, VU0/VU1 code and data and the EE
+  context to `ps2_debug_dumps\snapshot\`, plus a GS frame dump.
+- `0033-vu0-vclipw-flag-order-and-abs-w.patch` (recompiler): VU0 macro `VCLIPw` set its flags in the wrong bit
+  order and compared against `w` instead of `|w|`. Bit 0 = +x, bit 1 = -x, bit 2 = +y and so on.
+- `0034-vu0-macro-mac-and-status-flags.patch` (recompiler): VU0 macro FMAC instructions (and ACC forms) now
+  update the MAC flags (Z bits 0-3, S bits 4-7, x = highest bit) and the status flags with their sticky bits.
+  Game code that reads them with `CFC2` / `VCALLMS` results depended on this.
+- `0035-vu0-microprogram-run-to-end.patch`: VU0 microprograms were cut off after 4096 instructions; the cap is
+  now 4,000,000, and a log line reports any run longer than 4096.
+- `0036-vu0-div-sqrt-rsqrt-ps2-semantics.patch` (recompiler): VU0 `VDIV`, `VSQRT` and `VRSQRT` follow the PS2:
+  divide by zero gives +-0x7F7FFFFF and sets D/I, `VSQRT` takes `|ft|` and sets I for negative input,
+  infinities and NaNs are clamped.
+- `0037-f11-vu1-trace.patch`, `0038-vu1-trace-gs-counters.patch` (debug): F11 records every VU1 `MSCAL` /
+  `MSCNT` (start and end PC, cycles, D/T stops, draws, vertex kicks, GIF packets, last texture) to
+  `ps2_debug_dumps\vu1_trace.txt`.
+- `0039-msvc-multiprocess-compile.patch` (build speed): adds `/MP16` to `ps2EntryRunner` and `ps2_runtime`, so
+  MSVC compiles the generated C++ on all cores. Together with `4b_quick_rebuild.bat` this makes rebuilding
+  after a runtime-only patch a matter of minutes.
+- `0040-f12-vu1-clipped-batch-capture.patch` (debug): a VU1 step hook; F8 captures the first VU1 batch that
+  hits the clipping path (`vu1_clipped_batch.txt`, `_data.bin`, `_code.bin`).
+- `0041-dma-chain-no-4096-tag-limit-and-f12-capture.patch`: **the main fix for the missing 3D world.** The DMA
+  chain walker gave up after 4096 tags, and this game's VIF1 frame list uses 10,000-24,000 tags per frame
+  (one `CALL` per object). Everything after tag 4096 (most of the scenery) was never sent. The limit is now
+  1,000,000; the first 8 chains over 4096 tags are logged. Also F12: one key that captures the DMA chain log
+  (`ps2_debug_dumps\dma_chain_log.txt`), VU1 trace, GS frame dump and memory snapshot together.
+- `0042-gs-debug-draw-filters-f5-f7.patch` (debug): in-game toggles to skip groups of GS draws, to isolate
+  rendering problems. F5 skips the post-process framebuffer copies, F6 the `T8H`/`T4HL`/`T4HH` palette-lookup
+  draws, F7 the FIX-factor additive blends. Each press is logged as `[gsdebug]`.
+
+### Debug keys (patches 0031-0042)
+
+| Key | What it does |
+|---|---|
+| F5 / F6 / F7 | Skip post-process copies / palette-lookup draws / FIX additive blends (toggle) |
+| F8 | Capture the first clipped VU1 batch |
+| F9 | GS frame dump (`gs_frame_dump.txt`) |
+| F10 | Memory snapshot (`ps2_debug_dumps\snapshot\`) |
+| F11 | VU1 trace (`ps2_debug_dumps\vu1_trace.txt`) |
+| F12 | Everything at once: DMA chain log, VU1 trace, GS dump, snapshot |
+
+The `test_A_gs2.bat`, `test_B_vifsync.bat` and `test_C_safe.bat` launchers run the game with
+`PS2X_GS_THREADS=2`, `PS2X_VIF1_SYNC=1`, or both of `PS2X_GS_THREADS=1` and `PS2X_VIF1_SYNC=1`, writing
+`log_A.txt` / `log_B.txt` / `log_C.txt`.
+
 ## Manual bindings
 
 Functions Ghidra couldn't name that were identified by hand (from their call patterns and the SIF
@@ -296,9 +347,14 @@ in this runtime a guest thread that never makes a syscall would never yield.
     share two cores. With one core each and a faster CPU, every one of them needs well under a frame's time
     (the VU1 thread, the busiest, used about 21 ms of CPU per frame on the 2.3 GHz machine).
 20. Sound (patch 0029): music and sound effects play.
-21. Still open: FMV cutscenes stay black (the opening movie never starts streaming its data, so no MPEG
-    data reaches the decoder), and SPECIAL FEATURES takes about 35 seconds of black screen to open (its data
-    loads at the speed the IOP sound driver accepts it).
+21. ~~FMV cutscenes stay black~~ (patch 0030: movies are decoded on the host with FFmpeg).
+22. ~~The first in-engine cutscene (Paris street) has almost no scenery~~ (patch 0041: DMA chains over 4096
+    tags were cut off; VU0 fixes 0033, 0034, 0036 were also needed).
+23. Still open: in that cutscene the screen flashes white and the scene is drawn small/clipped. Under
+    investigation: the frame's end-of-frame GS reset (SCISSOR_1 back to 512x224) is never reached because
+    one `CNT` tag in the VIF1 chain carries twice the packet's real quadword count, so the walk stops on
+    data. The cutscene also can't be skipped and hangs at its end. SPECIAL FEATURES takes about 35 seconds
+    of black screen to open (its data loads at the speed the IOP sound driver accepts it).
 
 ## Code overlays
 

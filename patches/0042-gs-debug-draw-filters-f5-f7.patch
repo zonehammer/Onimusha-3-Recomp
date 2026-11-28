@@ -1,0 +1,84 @@
+diff --git a/ps2xRuntime/src/lib/gs/gs_frontend.cpp b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
+index ff10736..8c67f97 100755
+--- a/ps2xRuntime/src/lib/gs/gs_frontend.cpp
++++ b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
+@@ -72,6 +72,12 @@ std::atomic<uint64_t> g_ps2xGsGifPackets{0};    // GIF packets processed
+ std::atomic<uint64_t> g_ps2xGsVertexKicks{0};   // vertex kicks (XYZ/XYZF writes)
+ std::atomic<uint64_t> g_ps2xGsVertexNoDraw{0};  // of those, with ADC set / non-drawing
+ 
++// Debug draw filters (toggled in-game with F5/F6/F7, see ps2_runtime.cpp):
++//  bit 0: skip sprites that read a framebuffer back as a texture (post-processing copies)
++//  bit 1: skip T8H/T4HL/T4HH palette-lookup draws
++//  bit 2: skip blends that use the FIX factor (ALPHA.C == 2, additive glow passes)
++std::atomic<uint32_t> g_ps2xGsDebugSkip{0};
++
+ void ps2xRequestGsFrameDump()
+ {
+     g_gsFrameDumpRequested.store(true);
+@@ -1675,10 +1681,32 @@ void GS::vertexKick(bool drawing)
+ 
+     if (drawing && m_backend)
+     {
++        bool debugSkipDraw = false;
++        if (const uint32_t skip = g_ps2xGsDebugSkip.load(std::memory_order_relaxed))
++        {
++            const GSContext &dc = m_ctx[m_prim.ctxt ? 1 : 0];
++            bool skipDraw = false;
++            if ((skip & 1u) && m_prim.tme && m_prim.type == GS_PRIM_SPRITE)
++            {
++                const uint32_t tbp = dc.tex0.tbp0;
++                for (const GSContext &c : m_ctx)
++                    if (tbp == c.frame.fbp * 32u || tbp == 56u * 32u || tbp == 112u * 32u || tbp == 128u * 32u || tbp == 144u * 32u)
++                        skipDraw = true;
++            }
++            if ((skip & 2u) && m_prim.tme &&
++                (dc.tex0.psm == GS_PSM_T8H || dc.tex0.psm == GS_PSM_T4HL || dc.tex0.psm == GS_PSM_T4HH))
++                skipDraw = true;
++            if ((skip & 4u) && m_prim.abe && ((dc.alpha >> 4) & 3u) == 2u)
++                skipDraw = true;
++            debugSkipDraw = skipDraw;
++        }
++        if (!debugSkipDraw)
++        {
+         GSPrimitiveBatch batch = buildDrawBatch(needed);
+         updatePreferredDisplaySourceForDraw(batch);
+         m_backend->Submit(batch);
+         recordDrawDebugEventUnlocked(needed);
++        }
+     }
+ 
+     switch (m_prim.type)
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index 1c219e4..3bc72e1 100755
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -17,6 +17,7 @@ extern std::atomic<uint64_t> g_ps2xGsVertexKicks;  // gs_frontend.cpp
+ extern std::atomic<uint64_t> g_ps2xGsVertexNoDraw; // gs_frontend.cpp
+ 
+ extern std::atomic<int> g_ps2xDmaLogKicks; // ps2_memory.cpp
++extern std::atomic<uint32_t> g_ps2xGsDebugSkip; // gs_frontend.cpp
+ extern void (*g_ps2xVu1StepHook)(VU1Interpreter &vu, uint32_t pc, uint32_t lower, uint32_t upper); // ps2_vu1_core.cpp
+ 
+ // F12 clipped-batch capture: records every VU1 instruction of each run while armed and writes
+@@ -2854,7 +2855,20 @@ void PS2Runtime::run()
+         {
+             ps2xRequestGsFrameDump();
+         }
+-        const bool captureAll = IsKeyPressed(KEY_F12);
++        const bool captureAll = IsKeyPressed(KEY_F12);
++        {
++            static const char *kSkipNames[3] = {"post-process framebuffer copies", "T8H palette-lookup draws", "FIX additive blends"};
++            const int skipKeys[3] = {KEY_F5, KEY_F6, KEY_F7};
++            for (int k = 0; k < 3; ++k)
++            {
++                if (IsKeyPressed(skipKeys[k]))
++                {
++                    const uint32_t now = g_ps2xGsDebugSkip.fetch_xor(1u << k) ^ (1u << k);
++                    std::cout << "[gsdebug] F" << (5 + k) << ": " << ((now >> k) & 1u ? "SKIPPING " : "drawing ") << kSkipNames[k]
++                              << std::endl;
++                }
++            }
++        }
+         if (IsKeyPressed(KEY_F8))
+         {
+             g_vu1CaptureArmed.store(true);

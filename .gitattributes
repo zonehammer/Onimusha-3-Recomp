@@ -1,0 +1,4 @@
+# Patches 0030 onward match the mixed CRLF/LF line endings of the PS2Recomp files they change.
+# Store them byte for byte so git apply sees exactly what was generated.
+patches/003*.patch -text
+patches/004*.patch -text

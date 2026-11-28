@@ -15,3 +15,13 @@ mc1/
 ps2_log.txt
 imgui.ini
 output_overlays/
+
+# Debug output written by the runtime and test launchers
+run_log.txt
+log_*.txt
+*_step_log.txt
+build_tools_log.txt
+gs_frame_dump.txt
+gs_history_frame_*.txt
+ps2_debug_dumps/
+screenshot*.png

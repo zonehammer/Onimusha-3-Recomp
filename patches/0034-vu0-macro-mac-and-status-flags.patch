@@ -1,0 +1,99 @@
+diff --git a/ps2xRecomp/src/lib/vu_translator.cpp b/ps2xRecomp/src/lib/vu_translator.cpp
+index ad186e0..f522cec 100755
+--- a/ps2xRecomp/src/lib/vu_translator.cpp
++++ b/ps2xRecomp/src/lib/vu_translator.cpp
+@@ -16,8 +16,85 @@ namespace ps2recomp
+     {
+     }
+ 
++    namespace
++    {
++        // VU0 macro-mode FMAC instructions update the MAC flag register (vi17) and the status
++        // register (vi16) on hardware. Games read them with CFC2 for sign/zero tests (plane and
++        // region checks), so they have to be kept up to date. MAC layout: Z flags bits 0-3 and
++        // S flags bits 4-7 with x = bit 3 .. w = bit 0 of each group; only lanes in the
++        // instruction's dest field can be set. Status: Z bit 0, S bit 1, sticky ZS/SS bits 6-7.
++        // Underflow/overflow are not tracked.
++        std::string vu0FmacFlagUpdate(const char *source, uint32_t dest)
++        {
++            return fmt::format(
++                " {{ alignas(16) uint32_t _fb[4]; _mm_store_ps(reinterpret_cast<float *>(_fb), {}); "
++                "uint32_t _fz = 0u, _fs = 0u; "
++                "for (uint32_t _fc = 0u; _fc < 4u; ++_fc) {{ const uint32_t _fm = 8u >> _fc; "
++                "if (({}u & _fm) == 0u) continue; "
++                "if ((_fb[_fc] & 0x7F800000u) == 0u) _fz |= _fm; "
++                "if ((_fb[_fc] >> 31) != 0u) _fs |= _fm; }} "
++                "ctx->vu0_mac_flags = (_fs << 4) | _fz; "
++                "const uint32_t _fst = (_fz ? 1u : 0u) | (_fs ? 2u : 0u); "
++                "ctx->vu0_status = static_cast<uint16_t>((ctx->vu0_status & 0xFFF0u) | _fst | (_fst << 6)); }}",
++                source, dest);
++        }
++
++        std::string vu0FlagSuffix(const Instruction &inst)
++        {
++            const uint32_t raw = inst.raw;
++            if ((raw >> 26) != 0x12u || ((raw >> 25) & 1u) == 0u)
++                return {};
++            const uint32_t dest = (raw >> 21) & 0xFu;
++            const uint8_t special1 = static_cast<uint8_t>(raw & 0x3Fu);
++            if (special1 >= 0x3C)
++            {
++                const uint8_t fn = static_cast<uint8_t>((((raw >> 6) & 0x1Fu) << 2) | (raw & 0x3u));
++                switch (fn)
++                {
++                case VU0_S2_VADDAx: case VU0_S2_VADDAy: case VU0_S2_VADDAz: case VU0_S2_VADDAw:
++                case VU0_S2_VSUBAx: case VU0_S2_VSUBAy: case VU0_S2_VSUBAz: case VU0_S2_VSUBAw:
++                case VU0_S2_VMADDAx: case VU0_S2_VMADDAy: case VU0_S2_VMADDAz: case VU0_S2_VMADDAw:
++                case VU0_S2_VMSUBAx: case VU0_S2_VMSUBAy: case VU0_S2_VMSUBAz: case VU0_S2_VMSUBAw:
++                case VU0_S2_VMULAx: case VU0_S2_VMULAy: case VU0_S2_VMULAz: case VU0_S2_VMULAw:
++                case VU0_S2_VADDA: case VU0_S2_VADDAq: case VU0_S2_VADDAi:
++                case VU0_S2_VMADDA: case VU0_S2_VMADDAq: case VU0_S2_VMADDAi:
++                case VU0_S2_VSUBA: case VU0_S2_VSUBAq: case VU0_S2_VSUBAi:
++                case VU0_S2_VMSUBA: case VU0_S2_VMSUBAq: case VU0_S2_VMSUBAi:
++                case VU0_S2_VMULA: case VU0_S2_VMULAq: case VU0_S2_VMULAi:
++                case VU0_S2_VOPMULA:
++                    return vu0FmacFlagUpdate("ctx->vu0_acc", dest);
++                default:
++                    return {};
++                }
++            }
++            switch (special1)
++            {
++            case VU0_S1_VADDx: case VU0_S1_VADDy: case VU0_S1_VADDz: case VU0_S1_VADDw:
++            case VU0_S1_VSUBx: case VU0_S1_VSUBy: case VU0_S1_VSUBz: case VU0_S1_VSUBw:
++            case VU0_S1_VMULx: case VU0_S1_VMULy: case VU0_S1_VMULz: case VU0_S1_VMULw:
++            case VU0_S1_VADD: case VU0_S1_VSUB: case VU0_S1_VMUL:
++            case VU0_S1_VADDq: case VU0_S1_VSUBq: case VU0_S1_VMULq:
++            case VU0_S1_VADDi: case VU0_S1_VSUBi: case VU0_S1_VMULi:
++            case VU0_S1_VMADDx: case VU0_S1_VMADDy: case VU0_S1_VMADDz: case VU0_S1_VMADDw:
++            case VU0_S1_VMSUBx: case VU0_S1_VMSUBy: case VU0_S1_VMSUBz: case VU0_S1_VMSUBw:
++            case VU0_S1_VMADD: case VU0_S1_VMADDq: case VU0_S1_VMADDi:
++            case VU0_S1_VMSUB: case VU0_S1_VMSUBq: case VU0_S1_VMSUBi:
++            case VU0_S1_VOPMSUB:
++            {
++                const uint32_t fd = (raw >> 6) & 0x1Fu;
++                const std::string src = fmt::format("ctx->vu0_vf[{}]", fd);
++                return vu0FmacFlagUpdate(src.c_str(), dest);
++            }
++            default:
++                return {};
++            }
++        }
++    }
++
+     std::string VuTranslator::translate(const Instruction &inst)
+     {
++        std::string translated = [&]() -> std::string
++        {
+         uint8_t format = inst.rs; // Use parsed rs field for COP2 format
+         uint8_t rt = inst.rt;
+         uint8_t rd = inst.rd;
+@@ -396,6 +473,8 @@ namespace ps2recomp
+         default:
+             return m_codeGenerator.emitUnhandledInstruction(inst, fmt::format("Unhandled COP2 format: 0x{:X}", format));
+         }
++        }();
++        return translated + vu0FlagSuffix(inst);
+     }
+ 
+ }

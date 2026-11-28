@@ -1,0 +1,74 @@
+diff --git a/ps2xRecomp/src/lib/vu_translation_helpers.cpp b/ps2xRecomp/src/lib/vu_translation_helpers.cpp
+index 5448b3e..e730164 100755
+--- a/ps2xRecomp/src/lib/vu_translation_helpers.cpp
++++ b/ps2xRecomp/src/lib/vu_translation_helpers.cpp
+@@ -70,32 +70,57 @@ namespace ps2recomp
+ 
+     std::string CodeGenerator::translateVU_VDIV(const Instruction &inst)
+     {
++        // // PS2 VU division unit: no inf/NaN. Zero divisors give +-max float and set D (or I for 0/0);
++        // // results are clamped to +-max float. Status bits: I=4, D=5, sticky IS=10, DS=11.
+         uint8_t fsf = inst.vectorInfo.fsf;
+         uint8_t ftf = inst.vectorInfo.ftf;
+         uint8_t fs_reg = inst.rd;
+         uint8_t ft_reg = inst.rt;
+ 
+-        return fmt::format("{{ float fs = _mm_cvtss_f32(_mm_shuffle_ps(ctx->vu0_vf[{}], ctx->vu0_vf[{}], _MM_SHUFFLE(0,0,0,{}))); float ft = _mm_cvtss_f32(_mm_shuffle_ps(ctx->vu0_vf[{}], ctx->vu0_vf[{}], _MM_SHUFFLE(0,0,0,{}))); ctx->vu0_q = (ft != 0.0f) ? (fs / ft) : 0.0f; }}", fs_reg, fs_reg, fsf, ft_reg, ft_reg, ftf);
++        return fmt::format("{{ float fs = _mm_cvtss_f32(_mm_shuffle_ps(ctx->vu0_vf[{}], ctx->vu0_vf[{}], _MM_SHUFFLE(0,0,0,{}))); "
++                           "float ft = _mm_cvtss_f32(_mm_shuffle_ps(ctx->vu0_vf[{}], ctx->vu0_vf[{}], _MM_SHUFFLE(0,0,0,{}))); "
++                           "uint32_t fsb, ftb; std::memcpy(&fsb, &fs, 4); std::memcpy(&ftb, &ft, 4); "
++                           "uint16_t st = static_cast<uint16_t>(ctx->vu0_status & ~0x30u); "
++                           "if ((ftb & 0x7F800000u) == 0u) {{ "
++                           "uint32_t qb = 0x7F7FFFFFu | ((fsb ^ ftb) & 0x80000000u); std::memcpy(&ctx->vu0_q, &qb, 4); "
++                           "st |= ((fsb & 0x7F800000u) == 0u) ? 0x410u : 0x820u; }} "
++                           "else {{ float q = fs / ft; if (std::isinf(q) || std::isnan(q)) {{ uint32_t qb = 0x7F7FFFFFu | ((fsb ^ ftb) & 0x80000000u); std::memcpy(&q, &qb, 4); }} ctx->vu0_q = q; }} "
++                           "ctx->vu0_status = st; }}",
++                           fs_reg, fs_reg, fsf, ft_reg, ft_reg, ftf);
+     }
+ 
+     std::string CodeGenerator::translateVU_VSQRT(const Instruction &inst)
+     {
++        // PS2 VSQRT: Q = sqrt(|ft|); a negative input sets I (and sticky IS).
+         uint8_t ftf = inst.vectorInfo.ftf;
+         uint8_t ft_reg = inst.rt;
+-        return fmt::format("{{ float ft = _mm_cvtss_f32(_mm_shuffle_ps(ctx->vu0_vf[{}], ctx->vu0_vf[{}], _MM_SHUFFLE(0,0,0,{}))); ctx->vu0_q = sqrtf(std::max(0.0f, ft)); }}", ft_reg, ft_reg, ftf);
+-    }
+-
+-    std::string CodeGenerator::translateVU_VRSQRT(const Instruction &inst)
+-    {
+-        uint8_t ftf = inst.vectorInfo.ftf;
+-        uint8_t ft_reg = inst.rt;
+-        // VRSQRT Q, fs.fsf, ft.ftf computes fs / sqrt(|ft|).
++        return fmt::format("{{ float ft = _mm_cvtss_f32(_mm_shuffle_ps(ctx->vu0_vf[{}], ctx->vu0_vf[{}], _MM_SHUFFLE(0,0,0,{}))); "
++                           "uint32_t ftb; std::memcpy(&ftb, &ft, 4); "
++                           "uint16_t st = static_cast<uint16_t>(ctx->vu0_status & ~0x30u); "
++                           "if ((ftb & 0x80000000u) != 0u && (ftb & 0x7F800000u) != 0u) st |= 0x410u; "
++                           "ctx->vu0_q = ((ftb & 0x7F800000u) == 0u) ? 0.0f : sqrtf(std::fabs(ft)); "
++                           "ctx->vu0_status = st; }}", ft_reg, ft_reg, ftf);
++    }
++
++    std::string CodeGenerator::translateVU_VRSQRT(const Instruction &inst)
++    {
++        // VRSQRT Q, fs.fsf, ft.ftf computes fs / sqrt(|ft|). As on the PS2: ft == 0 gives +-max float
++        // with fs's sign and sets D (I if fs is 0 too); negative ft sets I; no inf/NaN.
++        uint8_t ftf = inst.vectorInfo.ftf;
++        uint8_t ft_reg = inst.rt;
+         uint8_t fsf = inst.vectorInfo.fsf;
+         uint8_t fs_reg = inst.rd;
+         return fmt::format("{{ float fs = _mm_cvtss_f32(_mm_shuffle_ps(ctx->vu0_vf[{}], ctx->vu0_vf[{}], _MM_SHUFFLE(0,0,0,{}))); "
+-                           "float ft = std::fabs(_mm_cvtss_f32(_mm_shuffle_ps(ctx->vu0_vf[{}], ctx->vu0_vf[{}], _MM_SHUFFLE(0,0,0,{})))); "
+-                           "ctx->vu0_q = (ft > 0.0f) ? (fs / sqrtf(ft)) : 0.0f; }}", fs_reg, fs_reg, fsf, ft_reg, ft_reg, ftf);
+-    }
++                           "float ftr = _mm_cvtss_f32(_mm_shuffle_ps(ctx->vu0_vf[{}], ctx->vu0_vf[{}], _MM_SHUFFLE(0,0,0,{}))); "
++                           "uint32_t fsb, ftb; std::memcpy(&fsb, &fs, 4); std::memcpy(&ftb, &ftr, 4); "
++                           "uint16_t st = static_cast<uint16_t>(ctx->vu0_status & ~0x30u); "
++                           "if ((ftb & 0x7F800000u) == 0u) {{ "
++                           "uint32_t qb = 0x7F7FFFFFu | (fsb & 0x80000000u); std::memcpy(&ctx->vu0_q, &qb, 4); "
++                           "st |= ((fsb & 0x7F800000u) == 0u) ? 0x410u : 0x820u; }} "
++                           "else {{ if ((ftb & 0x80000000u) != 0u) st |= 0x410u; float q = fs / sqrtf(std::fabs(ftr)); "
++                           "if (std::isinf(q) || std::isnan(q)) {{ uint32_t qb = 0x7F7FFFFFu | (fsb & 0x80000000u); std::memcpy(&q, &qb, 4); }} ctx->vu0_q = q; }} "
++                           "ctx->vu0_status = st; }}", fs_reg, fs_reg, fsf, ft_reg, ft_reg, ftf);
++    }
+ 
+     std::string CodeGenerator::translateVU_VMTIR(const Instruction &inst)
+     {

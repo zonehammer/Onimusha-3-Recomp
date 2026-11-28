@@ -1,0 +1,139 @@
+diff --git a/ps2xRuntime/src/lib/ps2_memory.cpp b/ps2xRuntime/src/lib/ps2_memory.cpp
+index c731696..83da83e 100755
+--- a/ps2xRuntime/src/lib/ps2_memory.cpp
++++ b/ps2xRuntime/src/lib/ps2_memory.cpp
+@@ -239,6 +239,30 @@ static inline uint32_t gs_vram_offset(uint32_t basePage, uint32_t x, uint32_t y,
+ }
+ 
+ #include "runtime/ps2_vif1_async.h"
++#include <mutex>
++#include <atomic>
++#include <cstdio>
++
++// DMA chain diagnostics (F12 capture in ps2_runtime.cpp).
++std::atomic<int> g_ps2xDmaLogKicks{0};           // >0: log the next N chain-mode kicks
++std::atomic<uint64_t> g_ps2xDmaChainLimitHits{0};
++static FILE *g_ps2xDmaLogFile = nullptr;
++static std::mutex g_ps2xDmaLogMutex;
++static FILE *ps2xDmaLog()
++{
++    if (!g_ps2xDmaLogFile)
++        g_ps2xDmaLogFile = std::fopen("ps2_debug_dumps/dma_chain_log.txt", "w");
++    return g_ps2xDmaLogFile;
++}
++void ps2xDmaLogClose()
++{
++    std::lock_guard<std::mutex> lock(g_ps2xDmaLogMutex);
++    if (g_ps2xDmaLogFile)
++    {
++        std::fclose(g_ps2xDmaLogFile);
++        g_ps2xDmaLogFile = nullptr;
++    }
++}
+ 
+ namespace
+ {
+@@ -1382,7 +1406,13 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+                     uint32_t asr1 = m_ioRegisters[channelBase + 0x50];
+                     uint32_t asp = (chcr >> 4) & 0x3u;
+                     const bool tieEnabled = (chcr & (1u << 7)) != 0u;
+-                    const int kMaxChainTags = 4096;
++                    // Real DMACs have no tag limit; a frame's VIF1 chain (Onimusha 3's world: a CALL per
++                    // object, dozens of tags each) easily exceeds 4096 tags. This is only a guard
++                    // against a corrupt chain looping forever.
++                    const int kMaxChainTags = 1000000;
++                    const bool dmaLogThis = g_ps2xDmaLogKicks.load(std::memory_order_relaxed) > 0;
++                    const uint32_t dmaLogStartTadr = m_ioRegisters[channelBase + 0x30];
++                    std::string dmaLogText;
+                     std::vector<uint8_t> chainBuf;
+ 
+                     auto appendData = [&](uint32_t srcAddr, uint32_t qwCount)
+@@ -1479,6 +1509,13 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+                         uint32_t addr = static_cast<uint32_t>((tag >> 32) & 0x7FFFFFFF);
+                         lastTagUpper = static_cast<uint32_t>((tag >> 16) & 0xFFFFu);
+                         ++tagsProcessed;
++                        if (dmaLogThis && tagsProcessed <= 60000)
++                        {
++                            char line[96];
++                            std::snprintf(line, sizeof(line), "  tag@%08x id=%u qwc=%u addr=%08x asp=%u%s\n", currentTagAddr, id,
++                                          static_cast<unsigned>(tagQwc), addr, asp, irq ? " IRQ" : "");
++                            dmaLogText += line;
++                        }
+ 
+                         uint32_t dataAddr = 0;
+                         bool hasPayload = (tagQwc > 0);
+@@ -1559,6 +1596,32 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+                             break;
+                     }
+ 
++                    if (tagsProcessed > 4096)
++                    {
++                        const uint64_t hits = g_ps2xDmaChainLimitHits.fetch_add(1, std::memory_order_relaxed);
++                        if (hits < 8u)
++                            std::cout << "[dma] chain on channel 0x" << std::hex << channelBase << std::dec << " used " << tagsProcessed
++                                      << " tags (the old 4096-tag limit would have cut it)" << std::endl;
++                    }
++                    if (dmaLogThis)
++                    {
++                        std::lock_guard<std::mutex> lock(g_ps2xDmaLogMutex);
++                        if (FILE *lf = ps2xDmaLog())
++                        {
++                            std::fprintf(lf, "KICK ch=%08x start=%08x tags=%d end=%08x asp=%u bytes=%zu\n", channelBase, dmaLogStartTadr,
++                                         tagsProcessed, tagAddr, asp, chainBuf.size());
++                            std::fputs(dmaLogText.c_str(), lf);
++                        }
++                        if (g_ps2xDmaLogKicks.fetch_sub(1) == 1)
++                        {
++                            if (g_ps2xDmaLogFile)
++                            {
++                                std::fclose(g_ps2xDmaLogFile);
++                                g_ps2xDmaLogFile = nullptr;
++                            }
++                            std::cout << "[dmalog] wrote ps2_debug_dumps/dma_chain_log.txt" << std::endl;
++                        }
++                    }
+                     m_ioRegisters[channelBase + 0x30] = tagAddr;
+                     m_ioRegisters[channelBase + 0x40] = asr0;
+                     m_ioRegisters[channelBase + 0x50] = asr1;
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index 9df18e1..1c219e4 100755
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -16,6 +16,7 @@ extern std::atomic<uint64_t> g_ps2xGsGifPackets;   // gs_frontend.cpp
+ extern std::atomic<uint64_t> g_ps2xGsVertexKicks;  // gs_frontend.cpp
+ extern std::atomic<uint64_t> g_ps2xGsVertexNoDraw; // gs_frontend.cpp
+ 
++extern std::atomic<int> g_ps2xDmaLogKicks; // ps2_memory.cpp
+ extern void (*g_ps2xVu1StepHook)(VU1Interpreter &vu, uint32_t pc, uint32_t lower, uint32_t upper); // ps2_vu1_core.cpp
+ 
+ // F12 clipped-batch capture: records every VU1 instruction of each run while armed and writes
+@@ -2853,17 +2854,27 @@ void PS2Runtime::run()
+         {
+             ps2xRequestGsFrameDump();
+         }
+-        if (IsKeyPressed(KEY_F12))
++        const bool captureAll = IsKeyPressed(KEY_F12);
++        if (IsKeyPressed(KEY_F8))
+         {
+             g_vu1CaptureArmed.store(true);
+             std::cout << "[vu1capture] armed: waiting for a VU1 batch whose vertices are all clipped" << std::endl;
+         }
++        if (captureAll)
++        {
++            // F12: capture everything at once (DMA chain log, VU1 trace, GS frame dump, memory snapshot).
++            std::error_code ecAll;
++            std::filesystem::create_directories("ps2_debug_dumps", ecAll);
++            g_ps2xDmaLogKicks.store(400);
++            g_vu1TraceRemaining.store(kVu1TraceRuns);
++            std::cout << "[capture] F12: DMA log, VU1 trace, GS dump and snapshot" << std::endl;
++        }
+         if (IsKeyPressed(KEY_F11))
+         {
+             g_vu1TraceRemaining.store(kVu1TraceRuns);
+             std::cout << "[vu1trace] tracing the next " << kVu1TraceRuns << " VU1 runs" << std::endl;
+         }
+-        if (IsKeyPressed(KEY_F10))
++        if (IsKeyPressed(KEY_F10) || captureAll)
+         {
+             // Memory snapshot for debugging: EE RAM, scratchpad, VU0/VU1 memory, EE context
+             // (GPRs, FPU, VU0 macro registers), plus a GS frame dump of the same moment.

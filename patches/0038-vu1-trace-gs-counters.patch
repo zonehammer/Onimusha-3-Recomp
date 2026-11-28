@@ -1,0 +1,96 @@
+diff --git a/ps2xRuntime/src/lib/gs/gs_frontend.cpp b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
+index 95e099d..ff10736 100755
+--- a/ps2xRuntime/src/lib/gs/gs_frontend.cpp
++++ b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
+@@ -67,6 +67,10 @@ namespace
+ // Draw counter + last drawn texture, read by the F11 VU1 trace in ps2_runtime.cpp.
+ std::atomic<uint64_t> g_ps2xGsDrawCount{0};
+ std::atomic<uint32_t> g_ps2xGsLastDrawTbp{0};
++std::atomic<uint32_t> g_ps2xGsLastTex0Tbp{0};   // last TEX0_1/2 written
++std::atomic<uint64_t> g_ps2xGsGifPackets{0};    // GIF packets processed
++std::atomic<uint64_t> g_ps2xGsVertexKicks{0};   // vertex kicks (XYZ/XYZF writes)
++std::atomic<uint64_t> g_ps2xGsVertexNoDraw{0};  // of those, with ADC set / non-drawing
+ 
+ void ps2xRequestGsFrameDump()
+ {
+@@ -727,6 +731,7 @@ bool GS::copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
+ 
+ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
+ {
++    g_ps2xGsGifPackets.fetch_add(1, std::memory_order_relaxed);
+     ps2_vif1_async::waitIdle(); // EE-side GS access: let queued VIF1/VU1 work land first
+     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+     if (!data || sizeBytes < 16 || !m_backend)
+@@ -1320,6 +1325,7 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
+         int ci = (regAddr == GS_REG_TEX0_2) ? 1 : 0;
+         auto &t = m_ctx[ci].tex0;
+         t.tbp0 = static_cast<uint32_t>(value & 0x3FFF);
++        g_ps2xGsLastTex0Tbp.store(t.tbp0, std::memory_order_relaxed);
+         t.tbw = static_cast<uint8_t>((value >> 14) & 0x3F);
+         t.psm = static_cast<uint8_t>((value >> 20) & 0x3F);
+         t.tw = static_cast<uint8_t>((value >> 26) & 0xF);
+@@ -1618,6 +1624,9 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
+ 
+ void GS::vertexKick(bool drawing)
+ {
++    g_ps2xGsVertexKicks.fetch_add(1, std::memory_order_relaxed);
++    if (!drawing)
++        g_ps2xGsVertexNoDraw.fetch_add(1, std::memory_order_relaxed);
+     ++m_vtxCount;
+     ++m_vtxIndex;
+ 
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index 865f59e..6362384 100755
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -11,6 +11,10 @@
+ void ps2xRequestGsFrameDump(); // gs_frontend.cpp
+ extern std::atomic<uint64_t> g_ps2xGsDrawCount;   // gs_frontend.cpp
+ extern std::atomic<uint32_t> g_ps2xGsLastDrawTbp; // gs_frontend.cpp
++extern std::atomic<uint32_t> g_ps2xGsLastTex0Tbp;  // gs_frontend.cpp
++extern std::atomic<uint64_t> g_ps2xGsGifPackets;   // gs_frontend.cpp
++extern std::atomic<uint64_t> g_ps2xGsVertexKicks;  // gs_frontend.cpp
++extern std::atomic<uint64_t> g_ps2xGsVertexNoDraw; // gs_frontend.cpp
+ 
+ // F11 VU1 trace: the next kVu1TraceRuns MSCAL/MSCNT runs are written to ps2_debug_dumps/vu1_trace.txt.
+ namespace
+@@ -26,10 +30,15 @@ namespace
+         uint32_t startPc;
+         uint32_t top;
+         uint64_t draws0;
++        uint32_t tex0Tbp;
++        uint64_t gif0, vtx0, nodraw0, cycles0;
+         bool active;
+         VU1Interpreter &vu;
+         Vu1TraceScope(const char *k, VU1Interpreter &v, uint32_t pc, uint32_t t)
+-            : kind(k), startPc(pc), top(t), draws0(g_ps2xGsDrawCount.load(std::memory_order_relaxed)),
++            : kind(k), startPc(pc), top(t), draws0(g_ps2xGsDrawCount.load(std::memory_order_relaxed)),
++              tex0Tbp(g_ps2xGsLastTex0Tbp.load(std::memory_order_relaxed)), gif0(g_ps2xGsGifPackets.load(std::memory_order_relaxed)),
++              vtx0(g_ps2xGsVertexKicks.load(std::memory_order_relaxed)), nodraw0(g_ps2xGsVertexNoDraw.load(std::memory_order_relaxed)),
++              cycles0(v.state().cycles),
+               active(g_vu1TraceRemaining.load(std::memory_order_relaxed) != 0u), vu(v) {}
+         ~Vu1TraceScope()
+         {
+@@ -44,15 +53,18 @@ namespace
+                 std::filesystem::create_directories("ps2_debug_dumps", ec);
+                 g_vu1TraceFile = std::fopen("ps2_debug_dumps/vu1_trace.txt", "w");
+                 if (g_vu1TraceFile)
+-                    std::fprintf(g_vu1TraceFile, "kind\tstartPc\tendPc\ttop\tcycles\tstopD\tstopT\tdraws\tlastTbp\n");
++                    std::fprintf(g_vu1TraceFile, "kind\tstartPc\tendPc\ttop\tcycles\tstopD\tstopT\tdraws\tlastTbp\ttex0Tbp\tgif\tvtx\tnodraw\n");
+             }
+             if (g_vu1TraceFile)
+             {
+                 const VU1State &s = vu.state();
+-                std::fprintf(g_vu1TraceFile, "%s\t0x%x\t0x%x\t0x%x\t%llu\t%d\t%d\t%llu\t%u\n", kind, startPc, s.pc, top,
+-                             static_cast<unsigned long long>(s.cycles), s.stoppedByD ? 1 : 0, s.stoppedByT ? 1 : 0,
++                std::fprintf(g_vu1TraceFile, "%s\t0x%x\t0x%x\t0x%x\t%llu\t%d\t%d\t%llu\t%u\t%u\t%llu\t%llu\t%llu\n", kind, startPc, s.pc, top,
++                             static_cast<unsigned long long>(s.cycles - cycles0), s.stoppedByD ? 1 : 0, s.stoppedByT ? 1 : 0,
+                              static_cast<unsigned long long>(g_ps2xGsDrawCount.load(std::memory_order_relaxed) - draws0),
+-                             g_ps2xGsLastDrawTbp.load(std::memory_order_relaxed));
++                             g_ps2xGsLastDrawTbp.load(std::memory_order_relaxed), tex0Tbp,
++                             static_cast<unsigned long long>(g_ps2xGsGifPackets.load(std::memory_order_relaxed) - gif0),
++                             static_cast<unsigned long long>(g_ps2xGsVertexKicks.load(std::memory_order_relaxed) - vtx0),
++                             static_cast<unsigned long long>(g_ps2xGsVertexNoDraw.load(std::memory_order_relaxed) - nodraw0));
+             }
+             if (g_vu1TraceRemaining.fetch_sub(1) == 1u && g_vu1TraceFile)
+             {

@@ -1,0 +1,30 @@
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index 1daf2a4..ceeb783 100755
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -1662,10 +1662,24 @@ void PS2Runtime::executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint3
+ 
+     m_vu0.reset();
+     copyVu0ContextToState(ctx, m_vu0.state());
++    // On hardware a VCALLMS program runs until its E bit; the EE only waits for it where it
++    // reads results. Run it to completion here (a 4096-cycle cap cut longer programs, such as
++    // per-object loops, off half way). The cap below only guards against a runaway program.
++    constexpr uint32_t kVu0MicroprogramCycleCap = 4000000u;
+     m_vu0.execute(vu0Code, PS2_VU0_CODE_SIZE,
+                   vu0Data, PS2_VU0_DATA_SIZE,
+                   m_gs, &m_memory,
+-                  startPC, 0u, ctx->vu0_itop, 4096);
++                  startPC, 0u, ctx->vu0_itop, kVu0MicroprogramCycleCap);
++    {
++        const uint64_t used = m_vu0.state().cycles;
++        static std::atomic<uint32_t> s_vu0LongRuns{0};
++        if (used > 4096u && s_vu0LongRuns.fetch_add(1, std::memory_order_relaxed) < 16u)
++        {
++            std::cout << "[vu0] microprogram at 0x" << std::hex << startPC << std::dec << " ran " << used
++                      << " cycles (the old 4096-cycle cap cut it short)"
++                      << (used >= kVu0MicroprogramCycleCap ? " and still did not finish" : "") << std::endl;
++        }
++    }
+     copyVu0StateToContext(m_vu0.state(), ctx);
+ }
+ 

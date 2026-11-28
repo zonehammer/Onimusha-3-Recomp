@@ -1,0 +1,906 @@
+diff --git a/ps2xRuntime/CMakeLists.txt b/ps2xRuntime/CMakeLists.txt
+index 8a6f0dc..fee5fdf 100755
+--- a/ps2xRuntime/CMakeLists.txt
++++ b/ps2xRuntime/CMakeLists.txt
+@@ -395,6 +395,7 @@ add_library(ps2_runtime STATIC
+     src/lib/games_database.cpp
+     src/lib/ps2_overlays.cpp
+     src/lib/ps2_ipu_idec.cpp
++    src/lib/ps2_host_movie.cpp
+ )
+ 
+ if(PS2X_ENABLE_RUNTIME_LOGS)
+diff --git a/ps2xRuntime/include/ps2_host_movie.h b/ps2xRuntime/include/ps2_host_movie.h
+new file mode 100644
+index 0000000..1bf0f79
+--- /dev/null
++++ b/ps2xRuntime/include/ps2_host_movie.h
+@@ -0,0 +1,25 @@
++#pragma once
++
++// Host-side movie playback.
++//
++// Some games stream their FMVs (CRI Sofdec .sfd files, MPEG-2 video + ADX audio) through IOP
++// CD streaming and the IPU, neither of which the runtime emulates for movies. Instead, a game
++// override can hand the movie's file over to the host: it is decoded with FFmpeg and shown in
++// the runtime window (with its audio) while the game thread waits, then the game is told the
++// movie has ended.
++//
++// Thread use: ps2xHostMoviePlayBlocking() is called on the game thread; ps2xHostMoviePresent()
++// is called once per iteration of the window loop on the main (raylib) thread.
++
++#include <cstdint>
++#include <functional>
++
++// Plays entry `fileId` of the AFS archive (default game/IMAGE/IMAGE.AFS, override with the
++// PS2X_MOVIE_AFS environment variable). Blocks until the movie ends, is skipped (Enter/Space,
++// pad Start/Cross) or shouldAbort() returns true. Returns false without blocking when the entry
++// can't be played (missing archive, not an MPEG program stream), so the caller can fall back.
++bool ps2xHostMoviePlayBlocking(uint32_t fileId, const std::function<bool()> &shouldAbort);
++
++// Main thread. While a movie is playing, draws the current movie frame (BeginDrawing ..
++// EndDrawing) and returns true; the caller skips its normal frame. Returns false otherwise.
++bool ps2xHostMoviePresent();
+diff --git a/ps2xRuntime/include/ps2_overlay_overrides.h b/ps2xRuntime/include/ps2_overlay_overrides.h
+new file mode 100644
+index 0000000..aeceb04
+--- /dev/null
++++ b/ps2xRuntime/include/ps2_overlay_overrides.h
+@@ -0,0 +1,15 @@
++#pragma once
++
++// Per-module overrides for recompiled code overlays (see ps2_overlays.h). Kept in a separate
++// header so that adding one doesn't rebuild every generated overlay source.
++
++#include <cstdint>
++
++#include "ps2_runtime.h"
++
++// Replaces one function of one overlay module (matched by PS2OverlayModule::name) while that
++// module is resident. Other modules loaded at the same address are unaffected.
++void ps2xRegisterOverlayOverride(const char *moduleName, uint32_t address, PS2Runtime::RecompiledFunction function);
++
++// Like ps2xFindOverlayFunction, but ignores overrides (for an override calling the original).
++PS2Runtime::RecompiledFunction ps2xFindOverlayOriginalFunction(const uint8_t *rdram, uint32_t address);
+diff --git a/ps2xRuntime/src/lib/game_overrides.cpp b/ps2xRuntime/src/lib/game_overrides.cpp
+index f976bd6..492f5a8 100755
+--- a/ps2xRuntime/src/lib/game_overrides.cpp
++++ b/ps2xRuntime/src/lib/game_overrides.cpp
+@@ -1,11 +1,15 @@
+ #include "game_overrides.h"
+ #include "ps2_ipu_idec.h"
++#include "ps2_host_movie.h"
++#include "ps2_overlay_overrides.h"
+ #include "ps2_runtime.h"
+ #include "ps2_runtime_calls.h"
+ #include "ps2_stubs.h"
+ #include "ps2_syscalls.h"
+ #include "ps2_log.h"
+ #include <algorithm>
++#include <atomic>
++#include <cstdlib>
+ #include <cstring>
+ #include <cctype>
+ #include <filesystem>
+@@ -276,6 +280,70 @@ namespace
+                       });
+     }
+ 
++    // Onimusha 3 movies. The CRI Sofdec player (MWSFD/PS2EE 2.91) lives in code overlay
++    // area108.bin; the game starts a movie with mwPlyStartAfs(handle, 1, AFS file id). Movie data
++    // would be streamed by the IOP and decoded by the IPU, neither of which is emulated, so the
++    // movie is played on the host instead (ps2_host_movie.h) and the player then reports
++    // "play end" for that handle. PS2X_NO_HOST_MOVIES=1 restores the original behaviour.
++    constexpr const char *kOnimusha3MovieModule = "area108.bin";
++    constexpr uint32_t kMwPlyStartAfs = 0x00D16E68u;
++    constexpr uint32_t kMwSfdGetStat = 0x00D179B8u;
++    constexpr uint32_t kMwSfdStop = 0x00D16CE0u;
++    constexpr int32_t kMwsfdStatPlayEnd = 3;
++
++    std::atomic<uint32_t> g_onimusha3MovieHandle{0};
++    std::atomic<bool> g_onimusha3MovieDone{false};
++
++    void callOverlayOriginal(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t address)
++    {
++        if (PS2Runtime::RecompiledFunction original = ps2xFindOverlayOriginalFunction(rdram, address))
++        {
++            original(rdram, ctx, runtime);
++        }
++    }
++
++    void onimusha3MwPlyStartAfs(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++    {
++        const uint32_t handle = getRegU32(ctx, 4);
++        const uint32_t partition = getRegU32(ctx, 5);
++        const uint32_t fileId = getRegU32(ctx, 6);
++        std::cout << "[movie] mwPlyStartAfs handle=0x" << std::hex << handle << std::dec
++                  << " partition=" << partition << " file=" << fileId << std::endl;
++        const char *disable = std::getenv("PS2X_NO_HOST_MOVIES");
++        if ((disable == nullptr || disable[0] == '\0' || disable[0] == '0') &&
++            ps2xHostMoviePlayBlocking(fileId, [runtime]
++                                      { return runtime->isStopRequested(); }))
++        {
++            g_onimusha3MovieHandle.store(handle);
++            g_onimusha3MovieDone.store(true);
++            return;
++        }
++        g_onimusha3MovieHandle.store(0);
++        g_onimusha3MovieDone.store(false);
++        callOverlayOriginal(rdram, ctx, runtime, kMwPlyStartAfs);
++    }
++
++    void onimusha3MwSfdGetStat(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++    {
++        const uint32_t handle = getRegU32(ctx, 4);
++        if (handle != 0u && handle == g_onimusha3MovieHandle.load() && g_onimusha3MovieDone.load())
++        {
++            setReturnS32(ctx, kMwsfdStatPlayEnd);
++            return;
++        }
++        callOverlayOriginal(rdram, ctx, runtime, kMwSfdGetStat);
++    }
++
++    void onimusha3MwSfdStop(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++    {
++        if (getRegU32(ctx, 4) == g_onimusha3MovieHandle.load())
++        {
++            g_onimusha3MovieHandle.store(0);
++            g_onimusha3MovieDone.store(false);
++        }
++        callOverlayOriginal(rdram, ctx, runtime, kMwSfdStop);
++    }
++
+     // Onimusha 3: Demon Siege (USA), SLUS_206.94.
+     void applyOnimusha3(PS2Runtime &runtime)
+     {
+@@ -290,6 +358,11 @@ namespace
+ 
+         // IPU still-image decode (one macroblock strip per call) for full-screen images.
+         runtime.replaceFunction(0x0028CE60u, &onimusha3DecodeIpuStrip);
++
++        // FMVs (CRI Sofdec in overlay area108.bin) are played on the host.
++        ps2xRegisterOverlayOverride(kOnimusha3MovieModule, kMwPlyStartAfs, &onimusha3MwPlyStartAfs);
++        ps2xRegisterOverlayOverride(kOnimusha3MovieModule, kMwSfdGetStat, &onimusha3MwSfdGetStat);
++        ps2xRegisterOverlayOverride(kOnimusha3MovieModule, kMwSfdStop, &onimusha3MwSfdStop);
+     }
+ }
+ 
+diff --git a/ps2xRuntime/src/lib/ps2_host_movie.cpp b/ps2xRuntime/src/lib/ps2_host_movie.cpp
+new file mode 100644
+index 0000000..757e4a5
+--- /dev/null
++++ b/ps2xRuntime/src/lib/ps2_host_movie.cpp
+@@ -0,0 +1,612 @@
++#include "ps2_host_movie.h"
++#include "raylib.h"
++
++extern "C"
++{
++#include <libavcodec/avcodec.h>
++#include <libavformat/avformat.h>
++#include <libavutil/channel_layout.h>
++#include <libavutil/imgutils.h>
++#include <libswresample/swresample.h>
++#include <libswscale/swscale.h>
++}
++
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <condition_variable>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <deque>
++#include <iostream>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <vector>
++
++#if defined(_MSC_VER)
++#define PS2X_FSEEK64 _fseeki64
++#else
++#define PS2X_FSEEK64 fseeko
++#endif
++
++namespace
++{
++    constexpr int kOutRate = 48000;
++    constexpr size_t kMaxFrames = 30;                      // ~1 s of decoded video
++    constexpr size_t kMaxAudioSamples = kOutRate * 2 * 2;  // ~2 s of interleaved stereo s16
++
++    std::string afsPath()
++    {
++        if (const char *env = std::getenv("PS2X_MOVIE_AFS"))
++        {
++            if (env[0] != '\0')
++            {
++                return env;
++            }
++        }
++        return "game/IMAGE/IMAGE.AFS";
++    }
++
++    struct AfsEntry
++    {
++        int64_t offset = 0;
++        int64_t size = 0;
++    };
++
++    bool afsLookup(const std::string &path, uint32_t id, AfsEntry &entry)
++    {
++        FILE *f = std::fopen(path.c_str(), "rb");
++        if (!f)
++        {
++            return false;
++        }
++        uint8_t header[8];
++        bool ok = std::fread(header, 1, 8, f) == 8 && std::memcmp(header, "AFS\0", 4) == 0;
++        uint32_t count = 0;
++        if (ok)
++        {
++            std::memcpy(&count, header + 4, 4);
++            ok = id < count;
++        }
++        uint32_t pair[2] = {0, 0};
++        ok = ok && PS2X_FSEEK64(f, 8 + static_cast<int64_t>(id) * 8, SEEK_SET) == 0 && std::fread(pair, 4, 2, f) == 2;
++        uint8_t magic[4] = {0, 0, 0, 0};
++        ok = ok && pair[1] >= 4 && PS2X_FSEEK64(f, pair[0], SEEK_SET) == 0 && std::fread(magic, 1, 4, f) == 4;
++        std::fclose(f);
++        // Sofdec/PSS movies are MPEG program streams: they start with a pack header.
++        if (!ok || magic[0] != 0 || magic[1] != 0 || magic[2] != 1 || magic[3] != 0xBA)
++        {
++            return false;
++        }
++        entry.offset = pair[0];
++        entry.size = pair[1];
++        return true;
++    }
++
++    struct SubFile
++    {
++        FILE *file = nullptr;
++        int64_t base = 0;
++        int64_t size = 0;
++        int64_t pos = 0;
++    };
++
++    int subRead(void *opaque, uint8_t *buf, int bufSize)
++    {
++        SubFile *s = static_cast<SubFile *>(opaque);
++        const int64_t left = s->size - s->pos;
++        if (left <= 0)
++        {
++            return AVERROR_EOF;
++        }
++        const int n = static_cast<int>(std::min<int64_t>(bufSize, left));
++        if (PS2X_FSEEK64(s->file, s->base + s->pos, SEEK_SET) != 0)
++        {
++            return AVERROR(EIO);
++        }
++        const size_t got = std::fread(buf, 1, static_cast<size_t>(n), s->file);
++        if (got == 0)
++        {
++            return AVERROR_EOF;
++        }
++        s->pos += static_cast<int64_t>(got);
++        return static_cast<int>(got);
++    }
++
++    int64_t subSeek(void *opaque, int64_t offset, int whence)
++    {
++        SubFile *s = static_cast<SubFile *>(opaque);
++        if (whence == AVSEEK_SIZE)
++        {
++            return s->size;
++        }
++        whence &= ~AVSEEK_FORCE;
++        int64_t target = -1;
++        if (whence == SEEK_SET)
++            target = offset;
++        else if (whence == SEEK_CUR)
++            target = s->pos + offset;
++        else if (whence == SEEK_END)
++            target = s->size + offset;
++        if (target < 0 || target > s->size)
++        {
++            return -1;
++        }
++        s->pos = target;
++        return target;
++    }
++
++    struct VideoFrame
++    {
++        double pts = 0.0;
++        int width = 0;
++        int height = 0;
++        std::vector<uint8_t> rgba;
++    };
++
++    enum class Phase
++    {
++        Idle,
++        Requested,
++        Playing,
++        Finished
++    };
++
++    struct MovieState
++    {
++        std::mutex mutex;
++        std::condition_variable cv;
++        Phase phase = Phase::Idle;
++        AfsEntry entry;
++        std::atomic<bool> stop{false};
++        std::atomic<bool> decoderDone{false};
++        std::mutex joinMutex;
++        std::thread decoder;
++
++        std::mutex videoMutex;
++        std::condition_variable videoCv;
++        std::deque<VideoFrame> frames;
++        std::atomic<double> aspect{4.0 / 3.0};
++
++        std::mutex audioMutex;
++        std::condition_variable audioCv;
++        std::deque<int16_t> audio;
++
++        // Main thread only.
++        bool clockStarted = false;
++        std::chrono::steady_clock::time_point clockStart;
++        Texture2D texture{};
++        bool textureLoaded = false;
++        int textureWidth = 0;
++        int textureHeight = 0;
++        AudioStream stream{};
++        bool streamLoaded = false;
++    };
++
++    MovieState g_movie;
++
++    void audioCallback(void *buffer, unsigned int frames)
++    {
++        int16_t *out = static_cast<int16_t *>(buffer);
++        const size_t want = static_cast<size_t>(frames) * 2u;
++        size_t i = 0;
++        {
++            std::lock_guard<std::mutex> lock(g_movie.audioMutex);
++            for (; i < want && !g_movie.audio.empty(); ++i)
++            {
++                out[i] = g_movie.audio.front();
++                g_movie.audio.pop_front();
++            }
++        }
++        for (; i < want; ++i)
++        {
++            out[i] = 0;
++        }
++        g_movie.audioCv.notify_all();
++    }
++
++    void decoderMain(AfsEntry entry)
++    {
++        SubFile sub;
++        sub.file = std::fopen(afsPath().c_str(), "rb");
++        sub.base = entry.offset;
++        sub.size = entry.size;
++
++        AVFormatContext *fmt = nullptr;
++        AVIOContext *avio = nullptr;
++        AVCodecContext *vctx = nullptr;
++        AVCodecContext *actx = nullptr;
++        SwsContext *sws = nullptr;
++        SwrContext *swr = nullptr;
++        AVPacket *pkt = av_packet_alloc();
++        AVFrame *frame = av_frame_alloc();
++        int vs = -1;
++        int as = -1;
++        double firstPts = -1.0;
++        int64_t videoCount = 0;
++        double fps = 29.97;
++
++        auto openCodec = [](AVStream *st) -> AVCodecContext *
++        {
++            const AVCodec *codec = avcodec_find_decoder(st->codecpar->codec_id);
++            if (!codec)
++                return nullptr;
++            AVCodecContext *c = avcodec_alloc_context3(codec);
++            if (!c || avcodec_parameters_to_context(c, st->codecpar) < 0 || avcodec_open2(c, codec, nullptr) < 0)
++            {
++                avcodec_free_context(&c);
++                return nullptr;
++            }
++            return c;
++        };
++
++        auto handleVideo = [&](AVFrame *f)
++        {
++            double pts;
++            const int64_t ts = f->best_effort_timestamp;
++            if (ts != AV_NOPTS_VALUE)
++                pts = static_cast<double>(ts) * av_q2d(fmt->streams[vs]->time_base);
++            else
++                pts = static_cast<double>(videoCount) / fps;
++            ++videoCount;
++            if (firstPts < 0.0)
++                firstPts = pts;
++            pts -= firstPts;
++
++            sws = sws_getCachedContext(sws, f->width, f->height, static_cast<AVPixelFormat>(f->format),
++                                       f->width, f->height, AV_PIX_FMT_RGBA, SWS_BILINEAR, nullptr, nullptr, nullptr);
++            if (!sws)
++                return;
++            VideoFrame out;
++            out.pts = pts;
++            out.width = f->width;
++            out.height = f->height;
++            out.rgba.resize(static_cast<size_t>(f->width) * f->height * 4u);
++            uint8_t *dst[4] = {out.rgba.data(), nullptr, nullptr, nullptr};
++            int dstStride[4] = {f->width * 4, 0, 0, 0};
++            sws_scale(sws, f->data, f->linesize, 0, f->height, dst, dstStride);
++
++            std::unique_lock<std::mutex> lock(g_movie.videoMutex);
++            g_movie.videoCv.wait(lock, []
++                                 { return g_movie.frames.size() < kMaxFrames || g_movie.stop.load(); });
++            if (!g_movie.stop.load())
++                g_movie.frames.push_back(std::move(out));
++        };
++
++        auto handleAudio = [&](AVFrame *f)
++        {
++            if (!swr)
++                return;
++            const int outCount = swr_get_out_samples(swr, f->nb_samples);
++            if (outCount <= 0)
++                return;
++            std::vector<int16_t> tmp(static_cast<size_t>(outCount) * 2u);
++            uint8_t *outPtr = reinterpret_cast<uint8_t *>(tmp.data());
++            const int got = swr_convert(swr, &outPtr, outCount, (const uint8_t **)f->extended_data, f->nb_samples);
++            if (got <= 0)
++                return;
++            std::unique_lock<std::mutex> lock(g_movie.audioMutex);
++            g_movie.audioCv.wait(lock, []
++                                 { return g_movie.audio.size() < kMaxAudioSamples || g_movie.stop.load(); });
++            if (!g_movie.stop.load())
++                g_movie.audio.insert(g_movie.audio.end(), tmp.begin(), tmp.begin() + static_cast<size_t>(got) * 2u);
++        };
++
++        auto drain = [&](AVCodecContext *c, bool video)
++        {
++            while (!g_movie.stop.load() && avcodec_receive_frame(c, frame) == 0)
++            {
++                if (video)
++                    handleVideo(frame);
++                else
++                    handleAudio(frame);
++                av_frame_unref(frame);
++            }
++        };
++
++        bool ok = sub.file && pkt && frame;
++        if (ok)
++        {
++            unsigned char *ioBuffer = static_cast<unsigned char *>(av_malloc(65536));
++            avio = avio_alloc_context(ioBuffer, 65536, 0, &sub, &subRead, nullptr, &subSeek);
++            fmt = avformat_alloc_context();
++            ok = avio && fmt;
++            if (ok)
++            {
++                fmt->pb = avio;
++                ok = avformat_open_input(&fmt, nullptr, av_find_input_format("mpeg"), nullptr) >= 0;
++            }
++        }
++        if (ok)
++        {
++            avformat_find_stream_info(fmt, nullptr);
++            vs = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
++            for (unsigned i = 0; i < fmt->nb_streams; ++i)
++            {
++                if (fmt->streams[i]->codecpar->codec_id == AV_CODEC_ID_ADPCM_ADX)
++                {
++                    as = static_cast<int>(i);
++                    break;
++                }
++            }
++            if (as < 0)
++                as = av_find_best_stream(fmt, AVMEDIA_TYPE_AUDIO, -1, -1, nullptr, 0);
++            ok = vs >= 0 && (vctx = openCodec(fmt->streams[vs])) != nullptr;
++        }
++        if (ok)
++        {
++            AVStream *st = fmt->streams[vs];
++            if (st->avg_frame_rate.num > 0 && st->avg_frame_rate.den > 0)
++                fps = av_q2d(st->avg_frame_rate);
++            AVRational sar = av_guess_sample_aspect_ratio(fmt, st, nullptr);
++            const int w = st->codecpar->width;
++            const int h = st->codecpar->height;
++            if (w > 0 && h > 0)
++            {
++                const double sarValue = (sar.num > 0 && sar.den > 0) ? av_q2d(sar) : 1.0;
++                const double a = static_cast<double>(w) * sarValue / h;
++                g_movie.aspect.store(a > 0.5 && a < 3.0 ? a : 4.0 / 3.0);
++            }
++            if (as >= 0 && (actx = openCodec(fmt->streams[as])) != nullptr)
++            {
++                AVChannelLayout inLayout{};
++                if (actx->ch_layout.order == AV_CHANNEL_ORDER_UNSPEC || actx->ch_layout.nb_channels <= 0)
++                    av_channel_layout_default(&inLayout, std::max(1, actx->ch_layout.nb_channels));
++                else
++                    av_channel_layout_copy(&inLayout, &actx->ch_layout);
++                AVChannelLayout outLayout = AV_CHANNEL_LAYOUT_STEREO;
++                if (swr_alloc_set_opts2(&swr, &outLayout, AV_SAMPLE_FMT_S16, kOutRate, &inLayout, actx->sample_fmt,
++                                        actx->sample_rate, 0, nullptr) < 0 ||
++                    swr_init(swr) < 0)
++                {
++                    swr_free(&swr);
++                }
++                av_channel_layout_uninit(&inLayout);
++            }
++            std::cout << "[movie] decoding " << w << "x" << h << " @" << fps << " fps, audio "
++                      << (swr ? avcodec_get_name(actx->codec_id) : "none") << std::endl;
++
++            while (!g_movie.stop.load() && av_read_frame(fmt, pkt) >= 0)
++            {
++                if (pkt->stream_index == vs)
++                {
++                    if (avcodec_send_packet(vctx, pkt) >= 0)
++                        drain(vctx, true);
++                }
++                else if (actx && pkt->stream_index == as)
++                {
++                    if (avcodec_send_packet(actx, pkt) >= 0)
++                        drain(actx, false);
++                }
++                av_packet_unref(pkt);
++            }
++            if (!g_movie.stop.load())
++            {
++                avcodec_send_packet(vctx, nullptr);
++                drain(vctx, true);
++                if (actx)
++                {
++                    avcodec_send_packet(actx, nullptr);
++                    drain(actx, false);
++                }
++            }
++        }
++        else
++        {
++            std::cout << "[movie] could not open movie stream" << std::endl;
++        }
++
++        sws_freeContext(sws);
++        swr_free(&swr);
++        avcodec_free_context(&vctx);
++        avcodec_free_context(&actx);
++        if (fmt)
++            avformat_close_input(&fmt);
++        if (avio)
++        {
++            av_freep(&avio->buffer);
++            avio_context_free(&avio);
++        }
++        av_frame_free(&frame);
++        av_packet_free(&pkt);
++        if (sub.file)
++            std::fclose(sub.file);
++        g_movie.decoderDone.store(true);
++    }
++
++    void joinDecoder()
++    {
++        std::lock_guard<std::mutex> lock(g_movie.joinMutex);
++        g_movie.stop.store(g_movie.stop.load());
++        g_movie.videoCv.notify_all();
++        g_movie.audioCv.notify_all();
++        if (g_movie.decoder.joinable())
++            g_movie.decoder.join();
++    }
++
++    bool skipPressed()
++    {
++        if (IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_SPACE))
++            return true;
++        for (int pad = 0; pad < 4; ++pad)
++        {
++            if (IsGamepadAvailable(pad) &&
++                (IsGamepadButtonPressed(pad, GAMEPAD_BUTTON_MIDDLE_RIGHT) ||
++                 IsGamepadButtonPressed(pad, GAMEPAD_BUTTON_RIGHT_FACE_DOWN)))
++                return true;
++        }
++        return false;
++    }
++
++    void finishOnMainThread()
++    {
++        g_movie.stop.store(true);
++        joinDecoder();
++        if (g_movie.streamLoaded)
++        {
++            StopAudioStream(g_movie.stream);
++            UnloadAudioStream(g_movie.stream);
++            g_movie.streamLoaded = false;
++        }
++        if (g_movie.textureLoaded)
++        {
++            UnloadTexture(g_movie.texture);
++            g_movie.textureLoaded = false;
++        }
++        {
++            std::lock_guard<std::mutex> lock(g_movie.videoMutex);
++            g_movie.frames.clear();
++        }
++        {
++            std::lock_guard<std::mutex> lock(g_movie.audioMutex);
++            g_movie.audio.clear();
++        }
++        std::lock_guard<std::mutex> lock(g_movie.mutex);
++        g_movie.phase = Phase::Finished;
++        g_movie.cv.notify_all();
++    }
++}
++
++bool ps2xHostMoviePlayBlocking(uint32_t fileId, const std::function<bool()> &shouldAbort)
++{
++    AfsEntry entry;
++    if (!afsLookup(afsPath(), fileId, entry))
++    {
++        std::cout << "[movie] AFS entry " << fileId << " in " << afsPath() << " is not a playable movie" << std::endl;
++        return false;
++    }
++
++    std::unique_lock<std::mutex> lock(g_movie.mutex);
++    g_movie.entry = entry;
++    g_movie.stop.store(false);
++    g_movie.decoderDone.store(false);
++    g_movie.phase = Phase::Requested;
++    g_movie.cv.notify_all();
++
++    while (g_movie.phase != Phase::Finished)
++    {
++        g_movie.cv.wait_for(lock, std::chrono::milliseconds(50));
++        if (shouldAbort && shouldAbort())
++        {
++            // The window loop may be gone: stop the decoder here and return.
++            g_movie.stop.store(true);
++            lock.unlock();
++            joinDecoder();
++            lock.lock();
++            break;
++        }
++    }
++    g_movie.phase = Phase::Idle;
++    return true;
++}
++
++bool ps2xHostMoviePresent()
++{
++    {
++        std::lock_guard<std::mutex> lock(g_movie.mutex);
++        if (g_movie.phase == Phase::Requested)
++        {
++            joinDecoder();
++            g_movie.clockStarted = false;
++            g_movie.decoder = std::thread(decoderMain, g_movie.entry);
++            g_movie.phase = Phase::Playing;
++        }
++        if (g_movie.phase != Phase::Playing)
++        {
++            return false;
++        }
++    }
++
++    if (skipPressed())
++    {
++        std::cout << "[movie] skipped" << std::endl;
++        g_movie.stop.store(true);
++    }
++
++    bool haveFrame = false;
++    VideoFrame current;
++    bool queueEmpty = false;
++    {
++        std::lock_guard<std::mutex> lock(g_movie.videoMutex);
++        if (!g_movie.clockStarted && !g_movie.frames.empty())
++        {
++            g_movie.clockStarted = true;
++            g_movie.clockStart = std::chrono::steady_clock::now();
++        }
++        const double t = g_movie.clockStarted
++                             ? std::chrono::duration<double>(std::chrono::steady_clock::now() - g_movie.clockStart).count()
++                             : 0.0;
++        while (!g_movie.frames.empty() && g_movie.frames.front().pts <= t)
++        {
++            current = std::move(g_movie.frames.front());
++            g_movie.frames.pop_front();
++            haveFrame = true;
++        }
++        queueEmpty = g_movie.frames.empty();
++    }
++    g_movie.videoCv.notify_all();
++
++    if (g_movie.clockStarted && !g_movie.streamLoaded && IsAudioDeviceReady())
++    {
++        g_movie.stream = LoadAudioStream(kOutRate, 16, 2);
++        if (IsAudioStreamValid(g_movie.stream))
++        {
++            SetAudioStreamCallback(g_movie.stream, audioCallback);
++            PlayAudioStream(g_movie.stream);
++            g_movie.streamLoaded = true;
++        }
++    }
++
++    if (haveFrame)
++    {
++        if (!g_movie.textureLoaded || g_movie.textureWidth != current.width || g_movie.textureHeight != current.height)
++        {
++            if (g_movie.textureLoaded)
++                UnloadTexture(g_movie.texture);
++            Image image{current.rgba.data(), current.width, current.height, 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8};
++            g_movie.texture = LoadTextureFromImage(image);
++            SetTextureFilter(g_movie.texture, TEXTURE_FILTER_BILINEAR);
++            g_movie.textureLoaded = true;
++            g_movie.textureWidth = current.width;
++            g_movie.textureHeight = current.height;
++        }
++        else
++        {
++            UpdateTexture(g_movie.texture, current.rgba.data());
++        }
++    }
++
++    BeginDrawing();
++    ClearBackground(BLACK);
++    if (g_movie.textureLoaded)
++    {
++        const float screenW = static_cast<float>(GetScreenWidth());
++        const float screenH = static_cast<float>(GetScreenHeight());
++        const float aspect = static_cast<float>(g_movie.aspect.load());
++        float dstW = screenW;
++        float dstH = screenW / aspect;
++        if (dstH > screenH)
++        {
++            dstH = screenH;
++            dstW = screenH * aspect;
++        }
++        const Rectangle src{0.0f, 0.0f, static_cast<float>(g_movie.textureWidth), static_cast<float>(g_movie.textureHeight)};
++        const Rectangle dst{(screenW - dstW) * 0.5f, (screenH - dstH) * 0.5f, dstW, dstH};
++        DrawTexturePro(g_movie.texture, src, dst, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
++    }
++    EndDrawing();
++
++    bool audioEmpty;
++    {
++        std::lock_guard<std::mutex> lock(g_movie.audioMutex);
++        audioEmpty = g_movie.audio.empty();
++    }
++    if (g_movie.stop.load() || (g_movie.decoderDone.load() && queueEmpty && audioEmpty))
++    {
++        finishOnMainThread();
++        std::cout << "[movie] ended" << std::endl;
++    }
++    return true;
++}
+diff --git a/ps2xRuntime/src/lib/ps2_overlays.cpp b/ps2xRuntime/src/lib/ps2_overlays.cpp
+index fc1c793..1d8606a 100755
+--- a/ps2xRuntime/src/lib/ps2_overlays.cpp
++++ b/ps2xRuntime/src/lib/ps2_overlays.cpp
+@@ -1,7 +1,9 @@
+ #include "ps2_overlays.h"
++#include "ps2_overlay_overrides.h"
+ 
+ #include <algorithm>
+ #include <cstring>
++#include <string>
+ #include <vector>
+ 
+ namespace
+@@ -26,6 +28,42 @@ namespace
+     }
+ }
+ 
++namespace
++{
++    struct OverlayOverride
++    {
++        std::string moduleName;
++        uint32_t address;
++        PS2Runtime::RecompiledFunction function;
++    };
++
++    std::vector<OverlayOverride> &overlayOverrides()
++    {
++        static std::vector<OverlayOverride> overrides;
++        return overrides;
++    }
++
++    PS2Runtime::RecompiledFunction findOverlayFunction(const uint8_t *rdram, uint32_t address, bool allowOverride);
++}
++
++void ps2xRegisterOverlayOverride(const char *moduleName, uint32_t address, PS2Runtime::RecompiledFunction function)
++{
++    if (moduleName != nullptr && function != nullptr)
++    {
++        overlayOverrides().push_back({moduleName, address & 0x1FFFFFFFu, function});
++    }
++}
++
++PS2Runtime::RecompiledFunction ps2xFindOverlayFunction(const uint8_t *rdram, uint32_t address)
++{
++    return findOverlayFunction(rdram, address, true);
++}
++
++PS2Runtime::RecompiledFunction ps2xFindOverlayOriginalFunction(const uint8_t *rdram, uint32_t address)
++{
++    return findOverlayFunction(rdram, address, false);
++}
++
+ void ps2xRegisterOverlayModule(const PS2OverlayModule *module)
+ {
+     if (module != nullptr)
+@@ -34,7 +72,9 @@ void ps2xRegisterOverlayModule(const PS2OverlayModule *module)
+     }
+ }
+ 
+-PS2Runtime::RecompiledFunction ps2xFindOverlayFunction(const uint8_t *rdram, uint32_t address)
++namespace
++{
++PS2Runtime::RecompiledFunction findOverlayFunction(const uint8_t *rdram, uint32_t address, bool allowOverride)
+ {
+     const std::vector<const PS2OverlayModule *> &modules = overlayRegistry();
+     if (rdram == nullptr || modules.empty())
+@@ -68,6 +108,17 @@ PS2Runtime::RecompiledFunction ps2xFindOverlayFunction(const uint8_t *rdram, uin
+     }
+     s_lastModule = module;
+ 
++    if (allowOverride)
++    {
++        for (const OverlayOverride &entry : overlayOverrides())
++        {
++            if (entry.address == address && entry.moduleName == module->name)
++            {
++                return entry.function;
++            }
++        }
++    }
++
+     const PS2OverlayFunction *begin = module->functions;
+     const PS2OverlayFunction *end = module->functions + module->functionCount;
+     const PS2OverlayFunction *it = std::lower_bound(begin, end, address,
+@@ -79,3 +130,4 @@ PS2Runtime::RecompiledFunction ps2xFindOverlayFunction(const uint8_t *rdram, uin
+     }
+     return it->function;
+ }
++}
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index 02bd040..1a838b9 100755
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -6,6 +6,7 @@
+ #include "ps2_syscalls.h"
+ #include "game_overrides.h"
+ #include "ps2_overlays.h"
++#include "ps2_host_movie.h"
+ #include "ps2_runtime_macros.h"
+ #include "runtime/gs/gs_frontend.h"
+ #include "runtime/ee_scheduler.h"
+@@ -2638,6 +2639,17 @@ void PS2Runtime::run()
+ 
+             }
+         });
++        if (ps2xHostMoviePresent())
++        {
++            ps2PadHostPoll();
++            if (WindowShouldClose())
++            {
++                RUNTIME_LOG("[run] window close requested, breaking out of loop");
++                requestStop();
++                break;
++            }
++            continue;
++        }
+         uint32_t presentWidth = FB_WIDTH;
+         uint32_t presentHeight = DEFAULT_DISPLAY_HEIGHT;
+         UploadFrame(frameTex, this, presentWidth, presentHeight);

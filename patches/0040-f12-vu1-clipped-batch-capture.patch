@@ -1,0 +1,185 @@
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index 6362384..9df18e1 100755
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -16,6 +16,100 @@ extern std::atomic<uint64_t> g_ps2xGsGifPackets;   // gs_frontend.cpp
+ extern std::atomic<uint64_t> g_ps2xGsVertexKicks;  // gs_frontend.cpp
+ extern std::atomic<uint64_t> g_ps2xGsVertexNoDraw; // gs_frontend.cpp
+ 
++extern void (*g_ps2xVu1StepHook)(VU1Interpreter &vu, uint32_t pc, uint32_t lower, uint32_t upper); // ps2_vu1_core.cpp
++
++// F12 clipped-batch capture: records every VU1 instruction of each run while armed and writes
++// the first run whose vertices all came out non-drawing (ADC) to ps2_debug_dumps/vu1_clipped_batch.txt,
++// with the VU1 data memory as it was when that run started.
++namespace
++{
++    struct Vu1Step
++    {
++        uint32_t pc, lower, upper, clip, mac, status;
++        int16_t vi[16];
++        float vf[32][4];
++        float acc[4];
++        float q, p, i;
++    };
++    std::atomic<bool> g_vu1CaptureArmed{false};
++    std::vector<Vu1Step> g_vu1CaptureSteps;
++    std::vector<uint8_t> g_vu1CaptureData;
++    bool g_vu1CaptureRecording = false;
++
++    void vu1CaptureStep(VU1Interpreter &vu, uint32_t pc, uint32_t lower, uint32_t upper)
++    {
++        if (!g_vu1CaptureRecording || g_vu1CaptureSteps.size() > 200000u)
++            return;
++        const VU1State &s = vu.state();
++        Vu1Step st{};
++        st.pc = pc; st.lower = lower; st.upper = upper; st.clip = s.clip; st.mac = s.mac; st.status = s.status;
++        std::memcpy(st.vi, s.vi, sizeof(st.vi));
++        std::memcpy(st.vf, s.vf, sizeof(st.vf));
++        std::memcpy(st.acc, s.acc, sizeof(st.acc));
++        st.q = s.q; st.p = s.p; st.i = s.i;
++        g_vu1CaptureSteps.push_back(st);
++    }
++
++    void vu1CaptureBegin(PS2Memory &memory)
++    {
++        g_vu1CaptureRecording = g_vu1CaptureArmed.load(std::memory_order_relaxed);
++        if (!g_vu1CaptureRecording)
++            return;
++        g_ps2xVu1StepHook = &vu1CaptureStep;
++        g_vu1CaptureSteps.clear();
++        const uint8_t *data = memory.getVU1Data();
++        g_vu1CaptureData.assign(data, data + PS2_VU1_DATA_SIZE);
++    }
++
++    void vu1CaptureEnd(PS2Memory &memory, const char *kind, uint32_t startPc, uint32_t top, uint32_t tex0,
++                       uint64_t vtx, uint64_t nodraw)
++    {
++        if (!g_vu1CaptureRecording)
++            return;
++        g_vu1CaptureRecording = false;
++        if (vtx == 0u || nodraw != vtx)
++            return;
++        g_vu1CaptureArmed.store(false);
++        g_ps2xVu1StepHook = nullptr;
++        std::error_code ec;
++        std::filesystem::create_directories("ps2_debug_dumps", ec);
++        if (FILE *f = std::fopen("ps2_debug_dumps/vu1_clipped_data.bin", "wb"))
++        {
++            std::fwrite(g_vu1CaptureData.data(), 1, g_vu1CaptureData.size(), f);
++            std::fclose(f);
++        }
++        if (FILE *f = std::fopen("ps2_debug_dumps/vu1_clipped_code.bin", "wb"))
++        {
++            std::fwrite(memory.getVU1Code(), 1, PS2_VU1_CODE_SIZE, f);
++            std::fclose(f);
++        }
++        FILE *f = std::fopen("ps2_debug_dumps/vu1_clipped_batch.txt", "w");
++        if (!f)
++            return;
++        std::fprintf(f, "kind=%s startPc=0x%x top=0x%x tex0Tbp=%u vertices=%llu nodraw=%llu steps=%zu\n", kind, startPc, top, tex0,
++                     static_cast<unsigned long long>(vtx), static_cast<unsigned long long>(nodraw), g_vu1CaptureSteps.size());
++        const Vu1Step *prev = nullptr;
++        for (const Vu1Step &st : g_vu1CaptureSteps)
++        {
++            std::fprintf(f, "pc=%04x L=%08x U=%08x clip=%06x mac=%04x st=%04x q=%g p=%g i=%g vi=", st.pc, st.lower, st.upper,
++                         st.clip & 0xFFFFFFu, st.mac & 0xFFFFu, st.status & 0xFFFFu, st.q, st.p, st.i);
++            for (int k = 1; k < 16; ++k)
++                std::fprintf(f, "%s%d", k == 1 ? "" : ",", st.vi[k]);
++            for (int r = 1; r < 32; ++r)
++            {
++                if (!prev || std::memcmp(prev->vf[r], st.vf[r], sizeof(st.vf[r])) != 0)
++                    std::fprintf(f, " vf%d=(%g,%g,%g,%g)", r, st.vf[r][0], st.vf[r][1], st.vf[r][2], st.vf[r][3]);
++            }
++            if (!prev || std::memcmp(prev->acc, st.acc, sizeof(st.acc)) != 0)
++                std::fprintf(f, " acc=(%g,%g,%g,%g)", st.acc[0], st.acc[1], st.acc[2], st.acc[3]);
++            std::fprintf(f, "\n");
++            prev = &st;
++        }
++        std::fclose(f);
++        std::cout << "[vu1capture] wrote ps2_debug_dumps/vu1_clipped_batch.txt (" << g_vu1CaptureSteps.size() << " steps)" << std::endl;
++    }
++}
++
+ // F11 VU1 trace: the next kVu1TraceRuns MSCAL/MSCNT runs are written to ps2_debug_dumps/vu1_trace.txt.
+ namespace
+ {
+@@ -929,6 +1023,21 @@ bool PS2Runtime::syncCoreSubsystems()
+                                              (cpuContext->vu0_fbrst & (1u << 11)) != 0u;
+                                      }
+                                      Vu1TraceScope trace("MSCAL", m_vu1, startPC, top);
++                                     const uint32_t capStartPc = startPC;
++                                     const uint32_t capTex0 = g_ps2xGsLastTex0Tbp.load(std::memory_order_relaxed);
++                                     const uint64_t capVtx0 = g_ps2xGsVertexKicks.load(std::memory_order_relaxed);
++                                     const uint64_t capNoDraw0 = g_ps2xGsVertexNoDraw.load(std::memory_order_relaxed);
++                                     vu1CaptureBegin(m_memory);
++                                     struct CaptureEnd
++                                     {
++                                         PS2Memory &mem; uint32_t pc, top, tex0; uint64_t vtx0, nodraw0;
++                                         ~CaptureEnd()
++                                         {
++                                             vu1CaptureEnd(mem, "MSCAL", pc, top, tex0,
++                                                           g_ps2xGsVertexKicks.load(std::memory_order_relaxed) - vtx0,
++                                                           g_ps2xGsVertexNoDraw.load(std::memory_order_relaxed) - nodraw0);
++                                         }
++                                     } captureEnd{m_memory, capStartPc, top, capTex0, capVtx0, capNoDraw0};
+                                      m_vu1.execute(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
+                                                    m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
+                                                    m_gs, &m_memory, startPC, top, itop, 65536);
+@@ -955,6 +1064,21 @@ bool PS2Runtime::syncCoreSubsystems()
+                                              (cpuContext->vu0_fbrst & (1u << 11)) != 0u;
+                                      }
+                                      Vu1TraceScope trace("MSCNT", m_vu1, m_vu1.state().pc, top);
++                                     const uint32_t capStartPc = m_vu1.state().pc;
++                                     const uint32_t capTex0 = g_ps2xGsLastTex0Tbp.load(std::memory_order_relaxed);
++                                     const uint64_t capVtx0 = g_ps2xGsVertexKicks.load(std::memory_order_relaxed);
++                                     const uint64_t capNoDraw0 = g_ps2xGsVertexNoDraw.load(std::memory_order_relaxed);
++                                     vu1CaptureBegin(m_memory);
++                                     struct CaptureEnd
++                                     {
++                                         PS2Memory &mem; uint32_t pc, top, tex0; uint64_t vtx0, nodraw0;
++                                         ~CaptureEnd()
++                                         {
++                                             vu1CaptureEnd(mem, "MSCNT", pc, top, tex0,
++                                                           g_ps2xGsVertexKicks.load(std::memory_order_relaxed) - vtx0,
++                                                           g_ps2xGsVertexNoDraw.load(std::memory_order_relaxed) - nodraw0);
++                                         }
++                                     } captureEnd{m_memory, capStartPc, top, capTex0, capVtx0, capNoDraw0};
+                                      m_vu1.resume(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
+                                                   m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
+                                                   m_gs, &m_memory, top, itop, 65536);
+@@ -2729,6 +2853,11 @@ void PS2Runtime::run()
+         {
+             ps2xRequestGsFrameDump();
+         }
++        if (IsKeyPressed(KEY_F12))
++        {
++            g_vu1CaptureArmed.store(true);
++            std::cout << "[vu1capture] armed: waiting for a VU1 batch whose vertices are all clipped" << std::endl;
++        }
+         if (IsKeyPressed(KEY_F11))
+         {
+             g_vu1TraceRemaining.store(kVu1TraceRuns);
+diff --git a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
+index ebd72a0..e2e8d91 100755
+--- a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
++++ b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
+@@ -3,6 +3,9 @@
+ #include "runtime/gs/ps2_gif_arbiter.h"
+ #include "runtime/gs/gs_frontend.h"
+ #include "runtime/ps2_memory.h"
++
++// Debug hook (F12 clipped-batch capture in ps2_runtime.cpp): called after each VU1 instruction pair.
++void (*g_ps2xVu1StepHook)(VU1Interpreter &vu, uint32_t pc, uint32_t lower, uint32_t upper) = nullptr;
+ #include "ps2_vu1_detail.h"
+ 
+ #include <algorithm>
+@@ -2280,6 +2283,9 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
+         m_state.vf[0][3] = 1.0f;
+         m_state.vi[0] = 0;
+ 
++        if (g_ps2xVu1StepHook && m_unit == Unit::VU1)
++            g_ps2xVu1StepHook(*this, m_state.pc, decoded.lower, decoded.upper);
++
+         uint32_t nextPc = m_state.pc + 8u;
+         if (nextPc >= codeSize)
+             nextPc = 0u;

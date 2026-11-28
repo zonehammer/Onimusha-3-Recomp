@@ -1,0 +1,117 @@
+diff --git a/ps2xRuntime/src/lib/gs/gs_frontend.cpp b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
+index b196e84..95e099d 100755
+--- a/ps2xRuntime/src/lib/gs/gs_frontend.cpp
++++ b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
+@@ -64,6 +64,10 @@ namespace
+     }
+ }
+ 
++// Draw counter + last drawn texture, read by the F11 VU1 trace in ps2_runtime.cpp.
++std::atomic<uint64_t> g_ps2xGsDrawCount{0};
++std::atomic<uint32_t> g_ps2xGsLastDrawTbp{0};
++
+ void ps2xRequestGsFrameDump()
+ {
+     g_gsFrameDumpRequested.store(true);
+@@ -483,6 +487,8 @@ void GS::recordRegisterDebugEventUnlocked(uint8_t regAddr, uint64_t value)
+ 
+ void GS::recordDrawDebugEventUnlocked(int vertexCount)
+ {
++    g_ps2xGsDrawCount.fetch_add(1, std::memory_order_relaxed);
++    g_ps2xGsLastDrawTbp.store((m_prim.ctxt ? m_ctx[1].tex0.tbp0 : m_ctx[0].tex0.tbp0), std::memory_order_relaxed);
+     if (m_debugHistoryPaused && !gsFrameDumpActive())
+     {
+         return;
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index 0de26ff..865f59e 100755
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -9,6 +9,60 @@
+ #include "ps2_host_movie.h"
+ 
+ void ps2xRequestGsFrameDump(); // gs_frontend.cpp
++extern std::atomic<uint64_t> g_ps2xGsDrawCount;   // gs_frontend.cpp
++extern std::atomic<uint32_t> g_ps2xGsLastDrawTbp; // gs_frontend.cpp
++
++// F11 VU1 trace: the next kVu1TraceRuns MSCAL/MSCNT runs are written to ps2_debug_dumps/vu1_trace.txt.
++namespace
++{
++    std::atomic<uint32_t> g_vu1TraceRemaining{0};
++    std::mutex g_vu1TraceMutex;
++    FILE *g_vu1TraceFile = nullptr;
++    constexpr uint32_t kVu1TraceRuns = 6000;
++
++    struct Vu1TraceScope
++    {
++        const char *kind;
++        uint32_t startPc;
++        uint32_t top;
++        uint64_t draws0;
++        bool active;
++        VU1Interpreter &vu;
++        Vu1TraceScope(const char *k, VU1Interpreter &v, uint32_t pc, uint32_t t)
++            : kind(k), startPc(pc), top(t), draws0(g_ps2xGsDrawCount.load(std::memory_order_relaxed)),
++              active(g_vu1TraceRemaining.load(std::memory_order_relaxed) != 0u), vu(v) {}
++        ~Vu1TraceScope()
++        {
++            if (!active)
++                return;
++            std::lock_guard<std::mutex> lock(g_vu1TraceMutex);
++            if (g_vu1TraceRemaining.load() == 0u)
++                return;
++            if (g_vu1TraceFile == nullptr)
++            {
++                std::error_code ec;
++                std::filesystem::create_directories("ps2_debug_dumps", ec);
++                g_vu1TraceFile = std::fopen("ps2_debug_dumps/vu1_trace.txt", "w");
++                if (g_vu1TraceFile)
++                    std::fprintf(g_vu1TraceFile, "kind\tstartPc\tendPc\ttop\tcycles\tstopD\tstopT\tdraws\tlastTbp\n");
++            }
++            if (g_vu1TraceFile)
++            {
++                const VU1State &s = vu.state();
++                std::fprintf(g_vu1TraceFile, "%s\t0x%x\t0x%x\t0x%x\t%llu\t%d\t%d\t%llu\t%u\n", kind, startPc, s.pc, top,
++                             static_cast<unsigned long long>(s.cycles), s.stoppedByD ? 1 : 0, s.stoppedByT ? 1 : 0,
++                             static_cast<unsigned long long>(g_ps2xGsDrawCount.load(std::memory_order_relaxed) - draws0),
++                             g_ps2xGsLastDrawTbp.load(std::memory_order_relaxed));
++            }
++            if (g_vu1TraceRemaining.fetch_sub(1) == 1u && g_vu1TraceFile)
++            {
++                std::fclose(g_vu1TraceFile);
++                g_vu1TraceFile = nullptr;
++                std::cout << "[vu1trace] wrote ps2_debug_dumps/vu1_trace.txt" << std::endl;
++            }
++        }
++    };
++}
+ #include "ps2_runtime_macros.h"
+ #include "runtime/gs/gs_frontend.h"
+ #include "runtime/ee_scheduler.h"
+@@ -862,6 +916,7 @@ bool PS2Runtime::syncCoreSubsystems()
+                                          m_vu1.state().tBitEnabled =
+                                              (cpuContext->vu0_fbrst & (1u << 11)) != 0u;
+                                      }
++                                     Vu1TraceScope trace("MSCAL", m_vu1, startPC, top);
+                                      m_vu1.execute(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
+                                                    m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
+                                                    m_gs, &m_memory, startPC, top, itop, 65536);
+@@ -887,6 +942,7 @@ bool PS2Runtime::syncCoreSubsystems()
+                                          m_vu1.state().tBitEnabled =
+                                              (cpuContext->vu0_fbrst & (1u << 11)) != 0u;
+                                      }
++                                     Vu1TraceScope trace("MSCNT", m_vu1, m_vu1.state().pc, top);
+                                      m_vu1.resume(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
+                                                   m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
+                                                   m_gs, &m_memory, top, itop, 65536);
+@@ -2661,6 +2717,11 @@ void PS2Runtime::run()
+         {
+             ps2xRequestGsFrameDump();
+         }
++        if (IsKeyPressed(KEY_F11))
++        {
++            g_vu1TraceRemaining.store(kVu1TraceRuns);
++            std::cout << "[vu1trace] tracing the next " << kVu1TraceRuns << " VU1 runs" << std::endl;
++        }
+         if (IsKeyPressed(KEY_F10))
+         {
+             // Memory snapshot for debugging: EE RAM, scratchpad, VU0/VU1 memory, EE context

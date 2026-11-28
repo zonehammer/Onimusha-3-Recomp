@@ -1,0 +1,15 @@
+diff --git a/ps2xRuntime/CMakeLists.txt b/ps2xRuntime/CMakeLists.txt
+index fee5fdf..1fe4f44 100755
+--- a/ps2xRuntime/CMakeLists.txt
++++ b/ps2xRuntime/CMakeLists.txt
+@@ -511,6 +511,10 @@ endif()
+ 
+ if(MSVC)
+     target_compile_options(ps2EntryRunner PRIVATE /FS)
++    # Compile the ~64,000 generated sources on 16 cores (MSBuild otherwise builds a project's
++    # files one at a time).
++    target_compile_options(ps2EntryRunner PRIVATE /MP16)
++    target_compile_options(ps2_runtime PRIVATE /MP16)
+ endif()
+ 
+ target_include_directories(ps2_runtime PUBLIC

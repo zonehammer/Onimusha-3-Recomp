@@ -1,0 +1,58 @@
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index 9e25a9c..1daf2a4 100755
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -32,6 +32,8 @@ void ps2xRequestGsFrameDump(); // gs_frontend.cpp
+ #include <thread>
+ #include <functional>
+ #include <memory>
++#include <cstddef>
++#include <cstdio>
+ 
+ #if defined(_WIN32)
+ #include <process.h>
+@@ -2645,6 +2647,44 @@ void PS2Runtime::run()
+         {
+             ps2xRequestGsFrameDump();
+         }
++        if (IsKeyPressed(KEY_F10))
++        {
++            // Memory snapshot for debugging: EE RAM, scratchpad, VU0/VU1 memory, EE context
++            // (GPRs, FPU, VU0 macro registers), plus a GS frame dump of the same moment.
++            std::error_code ec;
++            std::filesystem::create_directories("ps2_debug_dumps/snapshot", ec);
++            auto writeBin = [](const char *path, const void *data, size_t size)
++            {
++                if (data == nullptr)
++                    return;
++                if (FILE *f = std::fopen(path, "wb"))
++                {
++                    std::fwrite(data, 1, size, f);
++                    std::fclose(f);
++                }
++            };
++            writeBin("ps2_debug_dumps/snapshot/ee_context.bin", &m_cpuContext, sizeof(m_cpuContext));
++            writeBin("ps2_debug_dumps/snapshot/rdram.bin", m_memory.getRDRAM(), PS2_RAM_SIZE);
++            writeBin("ps2_debug_dumps/snapshot/scratchpad.bin", m_memory.getScratchpad(), 0x4000u);
++            writeBin("ps2_debug_dumps/snapshot/vu0_data.bin", m_memory.getVU0Data(), 0x1000u);
++            writeBin("ps2_debug_dumps/snapshot/vu0_code.bin", m_memory.getVU0Code(), 0x1000u);
++            writeBin("ps2_debug_dumps/snapshot/vu1_data.bin", m_memory.getVU1Data(), 0x4000u);
++            writeBin("ps2_debug_dumps/snapshot/vu1_code.bin", m_memory.getVU1Code(), 0x4000u);
++            if (FILE *f = std::fopen("ps2_debug_dumps/snapshot/ee_context.txt", "w"))
++            {
++                std::fprintf(f, "sizeof(R5900Context)=%zu offset vu0_vf=%zu vu0_acc=%zu vu0_q=%zu pc=0x%08x\n",
++                             sizeof(R5900Context), offsetof(R5900Context, vu0_vf), offsetof(R5900Context, vu0_acc),
++                             offsetof(R5900Context, vu0_q), static_cast<unsigned>(m_cpuContext.pc));
++                for (int i = 0; i < 32; ++i)
++                {
++                    alignas(16) float v[4];
++                    _mm_store_ps(v, m_cpuContext.vu0_vf[i]);
++                    std::fprintf(f, "vf%02d %g %g %g %g\n", i, v[0], v[1], v[2], v[3]);
++                }
++            }
++            ps2xRequestGsFrameDump();
++            std::cout << "[snapshot] wrote ps2_debug_dumps/snapshot" << std::endl;
++        }
+         if (ps2xHostMoviePresent())
+         {
+             ps2PadHostPoll();

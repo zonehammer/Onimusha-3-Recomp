@@ -1,0 +1,116 @@
+diff --git a/ps2xRuntime/src/lib/gs/gs_frontend.cpp b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
+index 2011da1..6937721 100755
+--- a/ps2xRuntime/src/lib/gs/gs_frontend.cpp
++++ b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
+@@ -13,6 +13,63 @@
+ #include <iostream>
+ #include <sstream>
+ 
++// F9 frame dump: every GS draw of the next few vsyncs is written to gs_frame_dump.txt
++// (working directory), independent of the debug panel's 512-entry history.
++namespace
++{
++    std::atomic<bool> g_gsFrameDumpRequested{false};
++    FILE *g_gsFrameDumpFile = nullptr;
++    uint64_t g_gsFrameDumpStartTick = 0;
++    uint64_t g_gsFrameDumpCount = 0;
++    constexpr uint64_t kGsFrameDumpTicks = 4;
++
++    bool gsFrameDumpActive()
++    {
++        return g_gsFrameDumpFile != nullptr || g_gsFrameDumpRequested.load(std::memory_order_relaxed);
++    }
++
++    void gsFrameDumpDraw(const GSDebugHistoryEntry &e, uint64_t tick)
++    {
++        if (g_gsFrameDumpFile == nullptr)
++        {
++            if (!g_gsFrameDumpRequested.exchange(false))
++                return;
++            g_gsFrameDumpFile = std::fopen("gs_frame_dump.txt", "w");
++            if (g_gsFrameDumpFile == nullptr)
++                return;
++            g_gsFrameDumpStartTick = tick;
++            g_gsFrameDumpCount = 0;
++            std::fprintf(g_gsFrameDumpFile,
++                         "tick\tprim\tctxt\ttme\tabe\tfst\tfbp\tfbw\tfpsm\tfbmsk\tzbp\tzpsm\tzmask\ttest\talpha\t"
++                         "tbp\ttbw\ttpsm\ttw\tth\ttcc\ttfx\tcbp\tcpsm\tscissor\tverts\tx0\tx1\ty0\ty1\tz0\tz1\ta0\ta1\n");
++        }
++        if (tick >= g_gsFrameDumpStartTick + kGsFrameDumpTicks)
++        {
++            std::fclose(g_gsFrameDumpFile);
++            g_gsFrameDumpFile = nullptr;
++            std::cout << "[gsdump] wrote " << g_gsFrameDumpCount << " draws to gs_frame_dump.txt" << std::endl;
++            return;
++        }
++        ++g_gsFrameDumpCount;
++        std::fprintf(g_gsFrameDumpFile,
++                     "%llu\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t0x%02x\t0x%08x\t%u\t0x%02x\t%u\t0x%llx\t0x%llx\t"
++                     "%u\t%u\t0x%02x\t%u\t%u\t%u\t%u\t%u\t0x%02x\t%u,%u-%u,%u\t%u\t%.2f\t%.2f\t%.2f\t%.2f\t%.0f\t%.0f\t%u\t%u\n",
++                     static_cast<unsigned long long>(tick - g_gsFrameDumpStartTick), static_cast<unsigned>(e.prim.type),
++                     e.prim.ctxt ? 1u : 0u, e.prim.tme ? 1u : 0u, e.prim.abe ? 1u : 0u, e.prim.fst ? 1u : 0u,
++                     e.frame.fbp, e.frame.fbw, e.frame.psm, e.frame.fbmsk, e.zbuf.zbp, e.zbuf.psm, e.zbuf.zmask ? 1u : 0u,
++                     static_cast<unsigned long long>(e.test), static_cast<unsigned long long>(e.alpha),
++                     e.tex0.tbp0, e.tex0.tbw, e.tex0.psm, e.tex0.tw, e.tex0.th, e.tex0.tcc, e.tex0.tfx, e.tex0.cbp, e.tex0.cpsm,
++                     e.scissor.x0, e.scissor.y0, e.scissor.x1, e.scissor.y1, e.vertexCount,
++                     e.xMin, e.xMax, e.yMin, e.yMax, e.zMin, e.zMax, e.aMin, e.aMax);
++    }
++}
++
++void ps2xRequestGsFrameDump()
++{
++    g_gsFrameDumpRequested.store(true);
++    std::cout << "[gsdump] frame dump requested" << std::endl;
++}
++
+ namespace
+ {
+     static constexpr uint32_t kHostFrameWidth = 640u;
+@@ -426,7 +483,7 @@ void GS::recordRegisterDebugEventUnlocked(uint8_t regAddr, uint64_t value)
+ 
+ void GS::recordDrawDebugEventUnlocked(int vertexCount)
+ {
+-    if (m_debugHistoryPaused)
++    if (m_debugHistoryPaused && !gsFrameDumpActive())
+     {
+         return;
+     }
+@@ -458,6 +515,14 @@ void GS::recordDrawDebugEventUnlocked(int vertexCount)
+         entry.aMax = std::max(entry.aMax, v.a);
+     }
+ 
++    if (gsFrameDumpActive())
++    {
++        gsFrameDumpDraw(entry, m_privRegs ? m_privRegs->vsyncTick.load(std::memory_order_acquire) : 0u);
++    }
++    if (m_debugHistoryPaused)
++    {
++        return;
++    }
+     recordDebugEventUnlocked(entry);
+ }
+ 
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index 1a838b9..9e25a9c 100755
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -7,6 +7,8 @@
+ #include "game_overrides.h"
+ #include "ps2_overlays.h"
+ #include "ps2_host_movie.h"
++
++void ps2xRequestGsFrameDump(); // gs_frontend.cpp
+ #include "ps2_runtime_macros.h"
+ #include "runtime/gs/gs_frontend.h"
+ #include "runtime/ee_scheduler.h"
+@@ -2639,6 +2641,10 @@ void PS2Runtime::run()
+ 
+             }
+         });
++        if (IsKeyPressed(KEY_F9))
++        {
++            ps2xRequestGsFrameDump();
++        }
+         if (ps2xHostMoviePresent())
+         {
+             ps2PadHostPoll();
