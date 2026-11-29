@@ -1,0 +1,57 @@
+diff --git a/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp b/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
+index 6b224fe..84df8ff 100644
+--- a/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
++++ b/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
+@@ -10,6 +10,36 @@
+ #include <mutex>
+ #include <thread>
+ #include <cstring>
++#include <cstdio>
++#include <set>
++
++namespace
++{
++    // Diagnostic (patch 0064): log each distinct VIF1 BASE/OFFSET setting once, with the EE RAM address of the
++    // VIFcode and the words before it, to find where the scenery program's double buffer gets placed.
++    std::mutex s_vifBaseLogMutex;
++    std::set<uint64_t> s_vifBaseLogSeen;
++
++    void logVifBaseOffset(uint8_t opcode, uint16_t imm, const uint8_t *cmdPtr, const uint8_t *rdram, uint32_t rdramSize,
++                          uint32_t curBase, uint32_t curOfst, uint32_t curTops)
++    {
++        long long ramAddr = -1;
++        if (rdram && cmdPtr >= rdram && cmdPtr < rdram + rdramSize)
++            ramAddr = static_cast<long long>(cmdPtr - rdram);
++        const uint64_t key = (static_cast<uint64_t>(opcode) << 48) | (static_cast<uint64_t>(imm & 0x3FFu) << 32) |
++                             static_cast<uint64_t>(static_cast<uint32_t>(ramAddr));
++        std::lock_guard<std::mutex> lock(s_vifBaseLogMutex);
++        if (s_vifBaseLogSeen.size() >= 256u || !s_vifBaseLogSeen.insert(key).second)
++            return;
++        uint32_t prev[4] = {0u, 0u, 0u, 0u};
++        if (ramAddr >= 16)
++            std::memcpy(prev, cmdPtr - 16, sizeof(prev));
++        std::fprintf(stderr, "[vif1:%s] imm=0x%03x ram=0x%08llx base=0x%03x ofst=0x%03x tops=0x%03x prev=%08x %08x %08x %08x\n",
++                     opcode == 0x03 ? "BASE" : "OFFSET", static_cast<unsigned>(imm & 0x3FFu), ramAddr,
++                     curBase, curOfst, curTops, prev[0], prev[1], prev[2], prev[3]);
++        std::fflush(stderr);
++    }
++}
+ 
+ enum VIFCmd : uint8_t
+ {
+@@ -377,6 +407,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+         {
+             // VIF double-buffer setup. OFFSET clears DBF and resets TOPS to BASE.
+             // Do not rewrite BASE from the previous TOPS value.
++            logVifBaseOffset(opcode, imm, data + pos - 4u, m_rdram, PS2_RAM_SIZE, vif1_regs.base, vif1_regs.ofst, vif1_regs.tops);
+             vif1_regs.ofst = imm & 0x3FFu;
+             vif1_regs.tops = vif1_regs.base & 0x3FFu;
+             vif1_regs.stat &= ~(1u << 7); // clear DBF
+@@ -385,6 +416,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+         else if (opcode == VIF_BASE)
+         {
+             // BASE only updates the base register. TOPS changes on OFFSET/MSCAL.
++            logVifBaseOffset(opcode, imm, data + pos - 4u, m_rdram, PS2_RAM_SIZE, vif1_regs.base, vif1_regs.ofst, vif1_regs.tops);
+             vif1_regs.base = imm & 0x3FFu;
+             continue;
+         }

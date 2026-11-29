@@ -1,0 +1,46 @@
+diff --git a/ps2xRuntime/src/lib/gs/ps2_gs_pgs.cpp b/ps2xRuntime/src/lib/gs/ps2_gs_pgs.cpp
+index 5aef4e9..dc2c573 100755
+--- a/ps2xRuntime/src/lib/gs/ps2_gs_pgs.cpp
++++ b/ps2xRuntime/src/lib/gs/ps2_gs_pgs.cpp
+@@ -260,6 +260,12 @@ namespace
+     }
+ }
+ 
++// [pgsfield] The guest vsync tick of the vsync being scanned out (set by the window loop just before onVsync).
++// Its low bit is the field, exactly as the software GS presents it (gs_cpu_backend: vsyncTick & 1). The backend
++// used to flip its own bit on each scanout it actually did, so every skipped vsync (renderer busy) swapped the
++// fields and the picture bobbed by a line (text bouncing).
++std::atomic<uint64_t> g_ps2xPgsVsyncTick{0};
++
+ namespace ps2x_pgs
+ {
+     bool available() { return g_up.load(std::memory_order_relaxed); }
+@@ -443,7 +449,7 @@ namespace ps2x_pgs
+         }
+ 
+         VSyncInfo info = {};
+-        info.phase = (s.field ^= 1u);
++        info.phase = static_cast<uint32_t>(g_ps2xPgsVsyncTick.load(std::memory_order_relaxed) & 1ull);
+         info.dst_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+         info.dst_stage = VK_PIPELINE_STAGE_2_COPY_BIT;
+         info.dst_access = VK_ACCESS_2_TRANSFER_READ_BIT;
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index db50f94..a3b8a19 100755
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -26,6 +26,7 @@ extern void (*g_ps2xVu1StepHook)(VU1Interpreter &vu, uint32_t pc, uint32_t lower
+ // [vu1fast] defined in the VU translation unit (ps2_vu1_core.cpp); declared at file scope, not inside the
+ // anonymous namespace below, so it names the global function.
+ uint64_t ps2xVu1CodeHash(const uint8_t *code, uint32_t size, uint64_t generation);
++extern std::atomic<uint64_t> g_ps2xPgsVsyncTick; // [pgsfield] ps2_gs_pgs.cpp (file scope, see above)
+ 
+ namespace
+ {
+@@ -3161,6 +3162,7 @@ void PS2Runtime::run()
+             if (tick != s_pgsTick)
+             {
+                 s_pgsTick = tick;
++                g_ps2xPgsVsyncTick.store(tick, std::memory_order_relaxed);
+                 ps2x_pgs::onVsync(); // also brings the backend up on first use
+             }
+             uint32_t w = 0u, h = 0u;

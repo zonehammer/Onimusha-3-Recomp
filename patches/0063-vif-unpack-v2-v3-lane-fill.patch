@@ -1,0 +1,63 @@
+diff --git a/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp b/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
+index ea4b286..6b224fe 100644
+--- a/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
++++ b/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
+@@ -277,6 +277,15 @@ void PS2Memory::processVIF0Data(const uint8_t *data, uint32_t sizeBytes)
+                         std::memcpy(&scalar, srcVec + c * 4u, sizeof(scalar));
+                         lanes[c] = scalar;
+                     }
++                    if (components == 2)
++                    {
++                        lanes[2] = lanes[0];
++                        lanes[3] = lanes[1];
++                    }
++                    else if (components == 3 && static_cast<uint64_t>(srcVec - data) + 16u <= sizeBytes)
++                    {
++                        std::memcpy(&lanes[3], srcVec + 12u, sizeof(uint32_t));
++                    }
+                     _mm_storeu_si128(reinterpret_cast<__m128i *>(m_vu0Data + destOff), _mm_loadu_si128(reinterpret_cast<const __m128i *>(lanes)));
+                 }
+             }
+@@ -723,6 +732,42 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+                         handledFormat = false;
+                     }
+ 
++                    // Hardware lane fill (confirmed console behaviour, same as PCSX2): V2 unpacks write X,Y,X,Y and
++                    // V3 unpacks write the next source element into W. Leaving those lanes stale corrupted vertex
++                    // data (smeared cloth, giant stray triangles).
++                    if (handledFormat && decoded && vl < 3u)
++                    {
++                        if (components == 2)
++                        {
++                            decompressed[2] = decompressed[0];
++                            decompressed[3] = decompressed[1];
++                        }
++                        else if (components == 3)
++                        {
++                            const uint32_t elemBytes = (vl == 0u) ? 4u : ((vl == 1u) ? 2u : 1u);
++                            const uint8_t *wSrc = srcVec + 3u * elemBytes;
++                            if (static_cast<uint64_t>(wSrc - data) + elemBytes <= sizeBytes)
++                            {
++                                if (vl == 0u)
++                                {
++                                    uint32_t w = 0u;
++                                    std::memcpy(&w, wSrc, sizeof(w));
++                                    decompressed[3] = w;
++                                }
++                                else if (vl == 1u)
++                                {
++                                    uint16_t raw = 0u;
++                                    std::memcpy(&raw, wSrc, sizeof(raw));
++                                    decompressed[3] = extend16(raw);
++                                }
++                                else
++                                {
++                                    decompressed[3] = extend8(wSrc[0]);
++                                }
++                            }
++                        }
++                    }
++
+                     // Unknown compressed format fallback: preserve legacy raw-copy behavior.
+                     if (!handledFormat && decoded && !maskEnable && (vif1_regs.mode == 0u || vif1_regs.mode == 3u))
+                     {

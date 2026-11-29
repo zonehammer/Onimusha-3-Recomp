@@ -173,7 +173,8 @@ public static class O3Overlays
                 // Leaf function: the code before it (skipping nop padding) ends with jr ra + delay slot.
                 int b = j - 1, pad = 0;
                 while (b >= 0 && w[b] == 0 && pad < 4) { b--; pad++; }
-                if (b - 1 >= 0 && w[b - 1] == 0x03E00008u && j < words && w[j] != 0) s.Add(v);
+                // pad > 0 and w[b] == jr ra: the delay slot was a nop and was skipped as padding.
+                if (((pad > 0 && b >= 0 && w[b] == 0x03E00008u) || (b - 1 >= 0 && w[b - 1] == 0x03E00008u)) && j < words && w[j] != 0) s.Add(v);
             }
         }
         // Addresses the main ELF jumps to or points at inside this module, when they look like the
@@ -191,7 +192,7 @@ public static class O3Overlays
                 {
                     int b = j - 1, pad = 0;
                     while (b >= 0 && w[b] == 0 && pad < 4) { b--; pad++; }
-                    ok = b - 1 >= 0 && w[b - 1] == 0x03E00008u;
+                    ok = (pad > 0 && b >= 0 && w[b] == 0x03E00008u) || (b - 1 >= 0 && w[b - 1] == 0x03E00008u);
                 }
                 if (ok) s.Add(v);
             }
@@ -369,6 +370,7 @@ public static class O3Overlays
             uint b = v - 4;
             int pad = 0;
             while (b > textBase && textWord(b) == 0 && pad < 4) { b -= 4; pad++; }
+            if (pad > 0 && b >= textBase && textWord(b) == 0x03E00008u) return true; // nop delay slot skipped as padding
             return b > textBase && textWord(b - 4) == 0x03E00008u; // b is the delay slot of "jr ra"
         };
         Action<byte[]> scanPointers = img =>

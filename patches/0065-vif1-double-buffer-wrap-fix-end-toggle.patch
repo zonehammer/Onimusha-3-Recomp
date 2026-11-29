@@ -1,0 +1,87 @@
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index a3b8a19..b5de69f 100644
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -3059,6 +3059,13 @@ void PS2Runtime::run()
+             g_ps2xVu1Compiled.store(on);
+             std::cout << "[vu1compiled] Insert: VU1 programs run " << (on ? "fast/compiled" : "on the interpreter") << std::endl;
+         }
++        if (IsKeyPressed(KEY_END))
++        {
++            extern std::atomic<bool> g_ps2xVifDbufWrapFix;
++            const bool on = !g_ps2xVifDbufWrapFix.load();
++            g_ps2xVifDbufWrapFix.store(on);
++            std::cout << "[vif1] End: VU1 double-buffer wrap fix " << (on ? "ON" : "OFF") << std::endl;
++        }
+         if (IsKeyPressed(KEY_F9))
+         {
+             ps2xRequestGsFrameDump();
+@@ -3233,7 +3240,9 @@ void PS2Runtime::run()
+                 extern std::atomic<bool> g_ps2xVu1Compiled;
+                 std::snprintf(s_perfText[2], sizeof(s_perfText[2]), "GPU renderer (CPU side) %.0f%%   renderer: %s   VU1: %s", pgs, ps2x_pgs::presenting() ? "paraLLEl-GS (F2)" : "software (F2)",
+                               g_ps2xVu1Compiled.load() ? "fast (Ins)" : "interpreter (Ins)");
+-                std::snprintf(s_perfText[3], sizeof(s_perfText[3]), "F3 hides this");
++                extern std::atomic<bool> g_ps2xVifDbufWrapFix;
++                std::snprintf(s_perfText[3], sizeof(s_perfText[3]), "VU1 buffer fix: %s (End)   F3 hides this",
++                              g_ps2xVifDbufWrapFix.load() ? "on" : "off");
+                 vu1ProgReport();
+                 std::cout << "[perf] " << s_perfText[0] << " | " << s_perfText[1] << " | " << s_perfText[2] << std::endl;
+                 s_perfT0 = perfNow;
+diff --git a/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp b/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
+index 84df8ff..5a8f80a 100644
+--- a/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
++++ b/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
+@@ -13,6 +13,20 @@
+ #include <cstdio>
+ #include <set>
+ 
++// Patch 0065: Onimusha 3's scenery program sets BASE 0x362 / OFFSET 0xB0, so its first double buffer runs past the end
++// of VU1 data memory and its output wraps over the matrices at 0x3EF-0x3FF and 0x000-0x011 (giant flickering triangles).
++// When a double buffer would wrap, slide it down to the wrapped address so both halves fit. End key toggles it in game.
++std::atomic<bool> g_ps2xVifDbufWrapFix{true};
++
++static inline uint32_t vif1EffectiveBase(uint32_t base, uint32_t ofst)
++{
++    base &= 0x3FFu;
++    ofst &= 0x3FFu;
++    if (g_ps2xVifDbufWrapFix.load(std::memory_order_relaxed) && base + ofst > 0x3FFu)
++        return (base + ofst) & 0x3FFu;
++    return base;
++}
++
+ namespace
+ {
+     // Diagnostic (patch 0064): log each distinct VIF1 BASE/OFFSET setting once, with the EE RAM address of the
+@@ -409,7 +423,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+             // Do not rewrite BASE from the previous TOPS value.
+             logVifBaseOffset(opcode, imm, data + pos - 4u, m_rdram, PS2_RAM_SIZE, vif1_regs.base, vif1_regs.ofst, vif1_regs.tops);
+             vif1_regs.ofst = imm & 0x3FFu;
+-            vif1_regs.tops = vif1_regs.base & 0x3FFu;
++            vif1_regs.tops = vif1EffectiveBase(vif1_regs.base, vif1_regs.ofst);
+             vif1_regs.stat &= ~(1u << 7); // clear DBF
+             continue;
+         }
+@@ -461,9 +475,9 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+ 
+             const bool dbf = (vif1_regs.stat & (1u << 7)) != 0u;
+             if (dbf)
+-                vif1_regs.tops = vif1_regs.base & 0x3FFu;
++                vif1_regs.tops = vif1EffectiveBase(vif1_regs.base, vif1_regs.ofst);
+             else
+-                vif1_regs.tops = (vif1_regs.base + vif1_regs.ofst) & 0x3FFu;
++                vif1_regs.tops = (vif1EffectiveBase(vif1_regs.base, vif1_regs.ofst) + vif1_regs.ofst) & 0x3FFu;
+             vif1_regs.stat ^= (1u << 7); // toggle DBF
+ 
+             if (m_vu1MscalCallback)
+@@ -479,9 +493,9 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+ 
+             const bool dbf = (vif1_regs.stat & (1u << 7)) != 0u;
+             if (dbf)
+-                vif1_regs.tops = vif1_regs.base & 0x3FFu;
++                vif1_regs.tops = vif1EffectiveBase(vif1_regs.base, vif1_regs.ofst);
+             else
+-                vif1_regs.tops = (vif1_regs.base + vif1_regs.ofst) & 0x3FFu;
++                vif1_regs.tops = (vif1EffectiveBase(vif1_regs.base, vif1_regs.ofst) + vif1_regs.ofst) & 0x3FFu;
+             vif1_regs.stat ^= (1u << 7); // toggle DBF
+ 
+             if (m_vu1MscntCallback)

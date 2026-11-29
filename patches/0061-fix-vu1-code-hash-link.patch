@@ -1,0 +1,23 @@
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index c013391..db50f94 100755
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -23,6 +23,10 @@ extern void (*g_ps2xVu1StepHook)(VU1Interpreter &vu, uint32_t pc, uint32_t lower
+ // F12 clipped-batch capture: records every VU1 instruction of each run while armed and writes
+ // the first run whose vertices all came out non-drawing (ADC) to ps2_debug_dumps/vu1_clipped_batch.txt,
+ // with the VU1 data memory as it was when that run started.
++// [vu1fast] defined in the VU translation unit (ps2_vu1_core.cpp); declared at file scope, not inside the
++// anonymous namespace below, so it names the global function.
++uint64_t ps2xVu1CodeHash(const uint8_t *code, uint32_t size, uint64_t generation);
++
+ namespace
+ {
+     struct Vu1Step
+@@ -734,7 +738,6 @@ namespace
+ 
+     int vu1ProgCurrent(PS2Memory &mem, uint32_t startPc)
+     {
+-        extern uint64_t ps2xVu1CodeHash(const uint8_t *code, uint32_t size, uint64_t generation); // [vu1fast] VU TU
+         const uint64_t gen = mem.getVU1CodeGeneration();
+         if (gen != g_vu1ProgGen || g_vu1ProgCur < 0)
+         {

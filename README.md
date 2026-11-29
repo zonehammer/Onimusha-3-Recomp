@@ -1,5 +1,12 @@
 # Onimusha 3: Demon Siege (USA) – PS2Recomp workspace
 
+> **Status: on hold (29 Nov 2026).** The game boots, plays the opening cutscenes at close to full speed and
+> renders scenery and characters correctly, but stalls on a black screen after the second cutscene, where gameplay
+> should start (the game loop keeps running and streaming audio; it waits on something that never completes, most
+> likely an IOP reply). Other known issues: warped coat cloth in the opening cutscene, image wobble in the GPU
+> renderer. See "Patches" for what has been fixed so far.
+
+
 Serial **SLUS-20694**, boot ELF `SLUS_206.94` (disc version 1.01, NTSC).
 SHA-256 of the ELF: `22955889d3db316fb039d0c805debc8188c384211fb4ddbfedc3e1238e7dd78a`
 
@@ -324,6 +331,32 @@ keeping it constant means a new stub binding recompiles a few files instead of a
   that can write it, and the few FMACs whose flags a flag read can see run the interpreter's own code with flags
   on. Verified against 2,700 captured runs of all 15 programs (incl. a gameplay capture) and 621 fuzzed runs:
   identical to the interpreter. 2.9x faster than the 0054 path on the gameplay capture.
+
+- `0060-vu1-program-id-once-per-upload-fast-9eb8.patch`: the game re-sends VU1 micro code about 2,000 times a
+  second. A VIF MPG that leaves the code unchanged no longer counts as a new upload, and the program in micro
+  memory is identified once per real upload (memcmp against images already seen, shared by the compiled path,
+  the fast path and the [vu1prog] stats) instead of FNV-hashing 16 KB up to three times. The fast path no longer
+  needs the program to be in the 0054 table, and is chosen before the interpreter's flag scan. Adds the 16th
+  program (9eb8be5e44f81b23, seen in gameplay).
+- `0061-fix-vu1-code-hash-link.patch`: moves the `ps2xVu1CodeHash` declaration out of an anonymous namespace
+  (fixes the LNK2019 link error from 0060).
+- `0062-pgs-field-from-vsync-tick.patch`: paraLLEl-GS takes the interlace field from the real vsync count
+  instead of flipping it on every scanout call, which made the picture and text bounce in the GPU renderer.
+- `0063-vif-unpack-v2-v3-lane-fill.patch`: VIF UNPACK V2 now writes X,Y,X,Y and V3 writes the next source
+  element into W, as the real console does (same as PCSX2). These lanes were left stale, which broke vertex
+  data (smeared clothing, a giant orange triangle in the opening scene) on both VU1 paths.
+- `0064-diag-log-vif1-base-offset.patch` (debug): logs each distinct VIF1 BASE/OFFSET value once to run_log.txt.
+- `0065-vif1-double-buffer-wrap-fix-end-toggle.patch`: if a VIF1 double buffer would run past the end of VU1 data
+  memory, it is moved down so both halves fit (**End** toggles it). A safety net only: the bogus BASE 0x362 that
+  needed it came from the VIF desync fixed by 0066.
+- `0066-vif1-direct-image-continuation-no-desync.patch`: when a texture (GIF IMAGE) runs past the end of a
+  DIRECT payload, its rest is taken from the next DIRECT's payload. The old code ate the bytes after the DIRECT as
+  image data, swallowing VIFcodes and desynchronising the VIF1 stream: a bogus BASE 0x362 that let the scenery
+  program overwrite its matrices (giant flickering triangles) and character data written over bone matrices
+  (spiky, stretched soldiers).
+- `overlays.ps1`: leaf functions reached only through a function pointer were missed when the previous
+  function's `jr ra` had a nop delay slot (the nop was skipped as padding). 168 such functions were missing,
+  e.g. 0x00D00440 in area103.bin, which stopped the game when gameplay started. Rerun `3b_recompile_overlays.bat`.
 
 ### Debug keys (patches 0031-0042)
 
