@@ -1,0 +1,127 @@
+diff -ruN a/ps2xRuntime/src/lib/ps2_memory.cpp b/ps2xRuntime/src/lib/ps2_memory.cpp
+--- a/ps2xRuntime/src/lib/ps2_memory.cpp	2026-11-28 20:23:04.910053196 +0000
++++ b/ps2xRuntime/src/lib/ps2_memory.cpp	2026-11-28 20:23:04.953053199 +0000
+@@ -2156,8 +2156,13 @@
+         m_gifArbiter->drain();
+ }
+ 
++// [vu1batch] Set while a VU1 run is being captured (ps2_runtime.cpp): sees every packet the VU1 XGKICKs.
++void (*g_ps2xGifSubmitHook)(GifPathId pathId, const uint8_t *data, uint32_t sizeBytes) = nullptr;
++
+ void PS2Memory::submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t sizeBytes, bool drainImmediately, bool path2DirectHl)
+ {
++    if (g_ps2xGifSubmitHook && data && sizeBytes)
++        g_ps2xGifSubmitHook(pathId, data, sizeBytes);
+     if (!data || sizeBytes < 16)
+         return;
+ 
+diff -ruN a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp	2026-11-28 20:23:04.869053194 +0000
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp	2026-11-28 20:23:04.954053199 +0000
+@@ -713,6 +713,7 @@
+ std::atomic<uint64_t> g_ps2xPerfVu1Us{0};
+ std::atomic<uint64_t> g_ps2xPerfGsUs{0};
+ 
++extern void (*g_ps2xGifSubmitHook)(GifPathId pathId, const uint8_t *data, uint32_t sizeBytes); // ps2_memory.cpp
+ // [vu1prog] Which VU1 microprograms run and how long they take, for the static VU1 recompiler. Each distinct
+ // 16 KB code image is written once to ps2_debug_dumps/vu1prog_<hash>.bin, each entry point is logged once, and
+ // the [perf] report lists the time per program. Runs on whichever thread executes VU1 (one at a time).
+@@ -794,6 +795,72 @@
+         }
+     };
+ 
++    // [vu1batch] F11 also records the next 600 VU1 runs to ps2_debug_dumps/vu1_batches.bin: state and data memory
++    // before and after each run and the GS packets it kicked, for replaying them through the VU1 interpreter and
++    // the static VU1 recompiler offline.
++    std::atomic<int> g_vu1BatchRemaining{0};
++    FILE *g_vu1BatchFile = nullptr;
++    std::vector<std::vector<uint8_t>> g_vu1BatchPackets;
++    void vu1BatchGifHook(GifPathId pathId, const uint8_t *data, uint32_t size)
++    {
++        if (pathId == GifPathId::Path1)
++            g_vu1BatchPackets.emplace_back(data, data + size);
++    }
++
++    struct Vu1BatchScope
++    {
++        bool active = false;
++        VU1Interpreter &vu;
++        PS2Memory &mem;
++        Vu1BatchScope(VU1Interpreter &v, PS2Memory &m, uint32_t kind, uint32_t startPc, uint32_t top, uint32_t itop, int progIdx) : vu(v), mem(m)
++        {
++            if (g_vu1BatchRemaining.load(std::memory_order_relaxed) <= 0)
++                return;
++            if (!g_vu1BatchFile)
++            {
++                std::error_code ec;
++                std::filesystem::create_directories("ps2_debug_dumps", ec);
++                g_vu1BatchFile = std::fopen("ps2_debug_dumps/vu1_batches.bin", "wb");
++                if (!g_vu1BatchFile)
++                {
++                    g_vu1BatchRemaining.store(0);
++                    return;
++                }
++            }
++            active = true;
++            const uint32_t hdr[6] = {0x31425556u, kind, startPc, top, itop, static_cast<uint32_t>(sizeof(VU1State))};
++            const uint64_t hash = progIdx >= 0 ? g_vu1Progs[progIdx].hash : 0ull;
++            std::fwrite(hdr, sizeof(hdr), 1, g_vu1BatchFile);
++            std::fwrite(&hash, sizeof(hash), 1, g_vu1BatchFile);
++            std::fwrite(&vu.state(), sizeof(VU1State), 1, g_vu1BatchFile);
++            std::fwrite(mem.getVU1Data(), 1, PS2_VU1_DATA_SIZE, g_vu1BatchFile);
++            g_vu1BatchPackets.clear();
++            g_ps2xGifSubmitHook = &vu1BatchGifHook;
++        }
++        ~Vu1BatchScope()
++        {
++            if (!active)
++                return;
++            g_ps2xGifSubmitHook = nullptr;
++            std::fwrite(&vu.state(), sizeof(VU1State), 1, g_vu1BatchFile);
++            std::fwrite(mem.getVU1Data(), 1, PS2_VU1_DATA_SIZE, g_vu1BatchFile);
++            const uint32_t count = static_cast<uint32_t>(g_vu1BatchPackets.size());
++            std::fwrite(&count, sizeof(count), 1, g_vu1BatchFile);
++            for (const auto &pkt : g_vu1BatchPackets)
++            {
++                const uint32_t size = static_cast<uint32_t>(pkt.size());
++                std::fwrite(&size, sizeof(size), 1, g_vu1BatchFile);
++                std::fwrite(pkt.data(), 1, size, g_vu1BatchFile);
++            }
++            if (g_vu1BatchRemaining.fetch_sub(1) == 1)
++            {
++                std::fclose(g_vu1BatchFile);
++                g_vu1BatchFile = nullptr;
++                std::cout << "[vu1batch] wrote ps2_debug_dumps/vu1_batches.bin" << std::endl;
++            }
++        }
++    };
++
+     void vu1ProgReport()
+     {
+         const uint32_t n = g_vu1ProgCount.load();
+@@ -1127,7 +1194,7 @@
+                                          m_vu1.state().tBitEnabled =
+                                              (cpuContext->vu0_fbrst & (1u << 11)) != 0u;
+                                      }
+-                                     Vu1TraceScope trace("MSCAL", m_vu1, startPC, top); Vu1ProgScope vu1Prog(m_memory, startPC); Ps2PerfTimer vu1Perf(g_ps2xPerfVu1Us);
++                                     Vu1TraceScope trace("MSCAL", m_vu1, startPC, top); Vu1ProgScope vu1Prog(m_memory, startPC); Vu1BatchScope vu1Batch(m_vu1, m_memory, 0u, startPC, top, itop, vu1Prog.idx); Ps2PerfTimer vu1Perf(g_ps2xPerfVu1Us);
+                                      const uint32_t capStartPc = startPC;
+                                      const uint32_t capTex0 = g_ps2xGsLastTex0Tbp.load(std::memory_order_relaxed);
+                                      const uint64_t capVtx0 = g_ps2xGsVertexKicks.load(std::memory_order_relaxed);
+@@ -1168,7 +1235,7 @@
+                                          m_vu1.state().tBitEnabled =
+                                              (cpuContext->vu0_fbrst & (1u << 11)) != 0u;
+                                      }
+-                                     Vu1TraceScope trace("MSCNT", m_vu1, m_vu1.state().pc, top); Vu1ProgScope vu1Prog(m_memory, m_vu1.state().pc); Ps2PerfTimer vu1Perf(g_ps2xPerfVu1Us);
++                                     Vu1TraceScope trace("MSCNT", m_vu1, m_vu1.state().pc, top); Vu1ProgScope vu1Prog(m_memory, m_vu1.state().pc); Vu1BatchScope vu1Batch(m_vu1, m_memory, 1u, m_vu1.state().pc, top, itop, vu1Prog.idx); Ps2PerfTimer vu1Perf(g_ps2xPerfVu1Us);
+                                      const uint32_t capStartPc = m_vu1.state().pc;
+                                      const uint32_t capTex0 = g_ps2xGsLastTex0Tbp.load(std::memory_order_relaxed);
+                                      const uint64_t capVtx0 = g_ps2xGsVertexKicks.load(std::memory_order_relaxed);
+@@ -2999,6 +3066,7 @@
+             std::error_code ecAll;
+             std::filesystem::create_directories("ps2_debug_dumps", ecAll);
+             g_ps2xDmaLogKicks.store(400);
++            g_vu1BatchRemaining.store(600);
+             g_vu1TraceRemaining.store(kVu1TraceRuns);
+             std::cout << "[capture] F12: DMA log, VU1 trace, GS dump and snapshot" << std::endl;
+         }

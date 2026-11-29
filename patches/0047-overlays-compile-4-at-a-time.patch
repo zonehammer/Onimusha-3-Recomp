@@ -1,0 +1,16 @@
+diff -ruN a/ps2xRuntime/CMakeLists.txt b/ps2xRuntime/CMakeLists.txt
+--- a/ps2xRuntime/CMakeLists.txt	2026-11-28 17:12:31.266891014 +0000
++++ b/ps2xRuntime/CMakeLists.txt	2026-11-28 17:12:31.353891020 +0000
+@@ -515,6 +515,12 @@
+     # files one at a time).
+     target_compile_options(ps2EntryRunner PRIVATE /MP16)
+     target_compile_options(ps2_runtime PRIVATE /MP16)
++    # The recompiled overlay files are very large: optimising them takes GBs of RAM and ages each. Compile them unoptimised (without the /O2 precompiled header, which would override /Od), 8 at a time.
++    set_source_files_properties(${RUNNER_OVERLAY_SRC_FILES} PROPERTIES COMPILE_OPTIONS "/Od;/MP8" SKIP_PRECOMPILE_HEADERS ON)
++    # The movie player (area108) and main_extra overlays need 10+ GB each even unoptimised: one at a time.
++    set(_ps2xBigOverlays ${RUNNER_OVERLAY_SRC_FILES})
++    list(FILTER _ps2xBigOverlays INCLUDE REGEX "ovl_(area108|main_extra)_")
++    set_source_files_properties(${_ps2xBigOverlays} PROPERTIES COMPILE_OPTIONS "/Od;/MP1" SKIP_PRECOMPILE_HEADERS ON)
+ endif()
+ 
+ target_include_directories(ps2_runtime PUBLIC

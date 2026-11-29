@@ -1,0 +1,84 @@
+diff -ruN a/ps2xRuntime/include/runtime/ps2_perf.h b/ps2xRuntime/include/runtime/ps2_perf.h
+--- a/ps2xRuntime/include/runtime/ps2_perf.h	2026-11-28 19:54:47.878947537 +0000
++++ b/ps2xRuntime/include/runtime/ps2_perf.h	2026-11-28 19:54:47.935947541 +0000
+@@ -7,7 +7,9 @@
+ 
+ extern std::atomic<uint64_t> g_ps2xPerfVif1BusyUs;   // VIF1/VU1 worker running jobs
+ extern std::atomic<uint64_t> g_ps2xPerfEeWaitVif1Us; // game threads blocked waiting for the VIF1/VU1 worker
+-extern std::atomic<uint64_t> g_ps2xPerfPgsUs;        // inside the paraLLEl-GS backend (packets + vsync)
++extern std::atomic<uint64_t> g_ps2xPerfPgsUs;        // inside the paraLLEl-GS backend (packets + vsync)
++extern std::atomic<uint64_t> g_ps2xPerfVu1Us;        // VU1 microprograms (MSCAL/MSCNT), including the GS packets they XGKICK
++extern std::atomic<uint64_t> g_ps2xPerfGsUs;         // GS packet processing (GS::processGIFPacket), from any thread
+ 
+ struct Ps2PerfTimer
+ {
+diff -ruN a/ps2xRuntime/src/lib/gs/gs_frontend.cpp b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
+--- a/ps2xRuntime/src/lib/gs/gs_frontend.cpp	2026-11-28 19:54:47.919947540 +0000
++++ b/ps2xRuntime/src/lib/gs/gs_frontend.cpp	2026-11-28 19:54:47.936947541 +0000
+@@ -2,6 +2,7 @@
+ #include <cstdlib>
+ #include "runtime/gs/gs_frontend.h"
+ #include "runtime/gs/ps2_gs_pgs.h"
++#include "runtime/ps2_perf.h"
+ #include "runtime/gs/gs_cpu_backend.h"
+ #include "gs_threaded_backend.h"
+ #include "ps2_log.h"
+@@ -739,6 +740,7 @@
+ 
+ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
+ {
++    Ps2PerfTimer perf(g_ps2xPerfGsUs);
+     g_ps2xGsGifPackets.fetch_add(1, std::memory_order_relaxed);
+     ps2_vif1_async::waitIdle(); // EE-side GS access: let queued VIF1/VU1 work land first
+     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+diff -ruN a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp	2026-11-28 19:54:47.899947539 +0000
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp	2026-11-28 19:54:47.936947541 +0000
+@@ -709,6 +709,8 @@
+ std::atomic<uint64_t> g_ps2xPerfVif1BusyUs{0};
+ std::atomic<uint64_t> g_ps2xPerfEeWaitVif1Us{0};
+ std::atomic<uint64_t> g_ps2xPerfPgsUs{0};
++std::atomic<uint64_t> g_ps2xPerfVu1Us{0};
++std::atomic<uint64_t> g_ps2xPerfGsUs{0};
+ 
+ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint32_t &outHeight)
+ {
+@@ -1030,7 +1032,7 @@
+                                          m_vu1.state().tBitEnabled =
+                                              (cpuContext->vu0_fbrst & (1u << 11)) != 0u;
+                                      }
+-                                     Vu1TraceScope trace("MSCAL", m_vu1, startPC, top);
++                                     Vu1TraceScope trace("MSCAL", m_vu1, startPC, top); Ps2PerfTimer vu1Perf(g_ps2xPerfVu1Us);
+                                      const uint32_t capStartPc = startPC;
+                                      const uint32_t capTex0 = g_ps2xGsLastTex0Tbp.load(std::memory_order_relaxed);
+                                      const uint64_t capVtx0 = g_ps2xGsVertexKicks.load(std::memory_order_relaxed);
+@@ -1071,7 +1073,7 @@
+                                          m_vu1.state().tBitEnabled =
+                                              (cpuContext->vu0_fbrst & (1u << 11)) != 0u;
+                                      }
+-                                     Vu1TraceScope trace("MSCNT", m_vu1, m_vu1.state().pc, top);
++                                     Vu1TraceScope trace("MSCNT", m_vu1, m_vu1.state().pc, top); Ps2PerfTimer vu1Perf(g_ps2xPerfVu1Us);
+                                      const uint32_t capStartPc = m_vu1.state().pc;
+                                      const uint32_t capTex0 = g_ps2xGsLastTex0Tbp.load(std::memory_order_relaxed);
+                                      const uint64_t capVtx0 = g_ps2xGsVertexKicks.load(std::memory_order_relaxed);
+@@ -3037,8 +3039,10 @@
+                 const double vu1 = 100.0 * static_cast<double>(g_ps2xPerfVif1BusyUs.exchange(0)) / us;
+                 const double eeWait = 100.0 * static_cast<double>(g_ps2xPerfEeWaitVif1Us.exchange(0)) / us;
+                 const double pgs = 100.0 * static_cast<double>(g_ps2xPerfPgsUs.exchange(0)) / us;
++                const double vu1Prog = 100.0 * static_cast<double>(g_ps2xPerfVu1Us.exchange(0)) / us;
++                const double gsParse = 100.0 * static_cast<double>(g_ps2xPerfGsUs.exchange(0)) / us;
+                 std::snprintf(s_perfText[0], sizeof(s_perfText[0]), "speed %.0f%% (%.1f of 59.94 vsyncs/s)  present %.1f fps", 100.0 * vps / 59.94, vps, s_perfFrames / perfDt);
+-                std::snprintf(s_perfText[1], sizeof(s_perfText[1]), "VU1/VIF1 worker busy %.0f%%   game waiting on VU1 %.0f%%", vu1, eeWait);
++                std::snprintf(s_perfText[1], sizeof(s_perfText[1]), "VU1/VIF1 worker busy %.0f%% (VU1 programs %.0f%%, GS packets %.0f%%)  game waiting on VU1 %.0f%%", vu1, vu1Prog, gsParse, eeWait);
+                 std::snprintf(s_perfText[2], sizeof(s_perfText[2]), "GPU renderer (CPU side) %.0f%%   renderer: %s", pgs, ps2x_pgs::presenting() ? "paraLLEl-GS (F2)" : "software (F2)");
+                 std::snprintf(s_perfText[3], sizeof(s_perfText[3]), "F3 hides this");
+                 std::cout << "[perf] " << s_perfText[0] << " | " << s_perfText[1] << " | " << s_perfText[2] << std::endl;
+@@ -3048,7 +3052,7 @@
+             }
+             if (s_perfOverlay)
+             {
+-                DrawRectangle(8, 8, 620, 96, Color{0, 0, 0, 170});
++                DrawRectangle(8, 8, 760, 96, Color{0, 0, 0, 170});
+                 for (int line = 0; line < 4; ++line)
+                     DrawText(s_perfText[line], 16, 14 + line * 22, 18, line == 3 ? GRAY : RAYWHITE);
+             }

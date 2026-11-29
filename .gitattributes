@@ -2,3 +2,4 @@
 # Store them byte for byte so git apply sees exactly what was generated.
 patches/003*.patch -text
 patches/004*.patch -text
+patches/005*.patch -text

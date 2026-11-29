@@ -1,0 +1,61 @@
+diff -ruN a/ps2xRuntime/src/lib/vu/ps2_vu1_upper.cpp b/ps2xRuntime/src/lib/vu/ps2_vu1_upper.cpp
+--- a/ps2xRuntime/src/lib/vu/ps2_vu1_upper.cpp	2026-11-28 21:03:58.916513959 +0000
++++ b/ps2xRuntime/src/lib/vu/ps2_vu1_upper.cpp	2026-11-28 21:03:58.916619066 +0000
+@@ -94,6 +94,7 @@
+             const bool productSum = kind == 3u || kind == 4u;
+             __m128 r;
+             __m128 product = _mm_setzero_ps();
++            __m128 accV = _mm_setzero_ps();
+             __m128i accExp = _mm_setzero_si128();
+             if (kind == 1u)
+                 r = _mm_add_ps(a, b);
+@@ -105,7 +106,7 @@
+             {
+                 alignas(16) float accN[4];
+                 vuNormalizeOperands4(m_state.acc, accN);
+-                const __m128 accV = _mm_load_ps(accN);
++                accV = _mm_load_ps(accN);
+                 product = _mm_mul_ps(a, b);
+                 r = kind == 3u ? _mm_add_ps(accV, product) : _mm_sub_ps(accV, product);
+                 accExp = _mm_and_si128(_mm_srli_epi32(_mm_castps_si128(accV), 23), _mm_set1_epi32(0xFF));
+@@ -123,14 +124,37 @@
+                 ok = _mm_andnot_si128(_mm_cmpgt_epi32(accExp, _mm_add_epi32(rExp, _mm_set1_epi32(17))), ok);
+                 ok = _mm_and_si128(ok, _mm_and_si128(_mm_cmpgt_epi32(pExp, _mm_set1_epi32(1)), _mm_cmplt_epi32(pExp, _mm_set1_epi32(254))));
+             }
++            // Lanes whose exact result is known without the exact path: an operand is +-0 (the product is
++            // exactly zero), or an add/sub cancels exactly. A zero result is +-0 with the host's sign (the
++            // exact zero's sign under the same rounding mode); a product-sum with a zero product returns acc
++            // unchanged. Their flags: Z (+S) for a zero result, and a zero product adds Z (+S) to the sticky.
++            const __m128 zf = _mm_setzero_ps();
++            const __m128 rZero = _mm_cmpeq_ps(r, zf);
++            const __m128 opZero = _mm_or_ps(_mm_cmpeq_ps(a, zf), _mm_cmpeq_ps(b, zf));
++            __m128 exactOk;
++            if (kind == 5u)
++                exactOk = _mm_and_ps(rZero, opZero);
++            else if (kind == 1u)
++                exactOk = _mm_and_ps(rZero, _mm_cmpeq_ps(a, _mm_xor_ps(b, _mm_set1_ps(-0.0f))));
++            else if (kind == 2u)
++                exactOk = _mm_and_ps(rZero, _mm_cmpeq_ps(a, b));
++            else
++            {
++                const __m128i rInRange = _mm_and_si128(_mm_cmpgt_epi32(rExp, _mm_set1_epi32(1)), _mm_cmplt_epi32(rExp, _mm_set1_epi32(254)));
++                exactOk = _mm_and_ps(opZero, _mm_or_ps(_mm_and_ps(rZero, _mm_cmpeq_ps(accV, zf)), _mm_castsi128_ps(rInRange)));
++            }
++            const int exactMask = _mm_movemask_ps(exactOk);
++            const int okMask = _mm_movemask_ps(_mm_castsi128_ps(ok)) | exactMask;
+             const int destMask = ((dest >> 3) & 1) | (((dest >> 2) & 1) << 1) | (((dest >> 1) & 1) << 2) | ((dest & 1) << 3);
+-            if ((_mm_movemask_ps(_mm_castsi128_ps(ok)) & destMask) == destMask)
++            if ((okMask & destMask) == destMask)
+             {
+                 const int signs = _mm_movemask_ps(r) & destMask;
++                const int zeros = _mm_movemask_ps(rZero) & destMask;
+                 uint8_t laneFlags[4];
+                 for (uint32_t c = 0; c < 4u; ++c)
+-                    laneFlags[c] = ((signs >> c) & 1) != 0 ? 0x2u : 0u;
+-                const uint32_t sticky = productSum && (_mm_movemask_ps(product) & destMask) != 0 ? 0x2u : 0u;
++                    laneFlags[c] = static_cast<uint8_t>((((signs >> c) & 1) != 0 ? 0x2u : 0u) | (((zeros >> c) & 1) != 0 ? 0x1u : 0u));
++                const uint32_t sticky = !productSum ? 0u : (((_mm_movemask_ps(product) & destMask) != 0 ? 0x2u : 0u) |
++                                                            ((_mm_movemask_ps(opZero) & destMask) != 0 ? 0x1u : 0u));
+                 if (m_flagsNeeded)
+                     updateFmacFlags(laneFlags, dest, sticky);
+                 alignas(16) float out[4];

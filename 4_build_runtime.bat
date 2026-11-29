@@ -2,6 +2,9 @@
 rem Step 4: copy generated C++ into the runtime and build ps2EntryRunner.exe (the native PC executable).
 rem Everything printed is also saved to build\4_build_runtime_output.txt
 setlocal
+rem Use the 64-bit compiler: the default 32-bit one is limited to ~4 GB per file and runs out of
+rem heap on the big recompiled overlay files, however much RAM the PC has.
+set "PreferredToolArchitecture=x64"
 cd /d "%~dp0"
 if "%~1"=="__run" goto run
 if not exist build mkdir build

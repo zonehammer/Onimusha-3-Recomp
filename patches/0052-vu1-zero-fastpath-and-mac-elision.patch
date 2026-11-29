@@ -1,0 +1,370 @@
+diff -ruN a/ps2xRuntime/include/runtime/ps2_vu1.h b/ps2xRuntime/include/runtime/ps2_vu1.h
+--- a/ps2xRuntime/include/runtime/ps2_vu1.h	2026-11-28 20:39:20.202876567 +0000
++++ b/ps2xRuntime/include/runtime/ps2_vu1.h	2026-11-28 20:39:20.202909886 +0000
+@@ -207,6 +207,12 @@
+     const PS2Memory *m_cachedMemory = nullptr;
+     uint32_t m_cachedCodeSize = 0;
+     uint64_t m_cachedCodeGeneration = 0;
++    // [macelide] MAC/status flags are only computed when code reachable from the current entry point can read
++    // them (FSEQ/FSAND/FSOR/FMEQ/FMAND/FMOR). Decided per (code upload, entry PC) by a walk of the control flow.
++    bool m_flagsNeeded = true;
++    uint64_t m_flagScanGeneration = ~0ull;
++    uint32_t m_flagScanPc = ~0u;
++    bool flagsReachable(const uint8_t *vuCode, uint32_t codeSize, uint32_t startPc) const;
+     bool m_decodedCodeCacheValid = false;
+ 
+     std::array<FlagPipelineEntry, kMaxFlagEntries> m_flagPipeline{};
+@@ -262,6 +268,7 @@
+     void applyFmacDestAcc(float *result, uint8_t dest);
+     void normalizeFmacResult(float *result, uint8_t dest, uint8_t laneFlags[4]);
+     bool calculateFmacExactResult(uint32_t component, long double &result) const;
++    bool calculateFmacExactResultD(uint32_t component, double &result) const;
+     uint8_t normalizeFmacExactResult(float &value, long double exactResult) const;
+     uint32_t calculateFmacProductSticky(uint8_t dest) const;
+     void updateFmacFlags(const uint8_t laneFlags[4], uint8_t dest, uint32_t extraSticky);
+diff -ruN a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
+--- a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp	2026-11-28 20:39:20.202536714 +0000
++++ b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp	2026-11-28 20:39:20.202686973 +0000
+@@ -1,4 +1,5 @@
+ #include <cstring>
++#include <vector>
+ #include "runtime/ps2_vu1.h"
+ #include "runtime/gs/ps2_gif_arbiter.h"
+ #include "runtime/gs/gs_frontend.h"
+@@ -443,6 +444,22 @@
+             continue;
+         }
+ 
++        {
++            // A zero host result whose exact value is also zero (an operand is zero, or the terms cancel
++            // exactly) gives +-0 with Z, which a double-precision recomputation decides exactly: products
++            // of two floats are exact in double, and a sum that cancels to zero cancels exactly.
++            uint32_t rbits = 0;
++            std::memcpy(&rbits, &result[component], sizeof(rbits));
++            double exactZero = 1.0;
++            if ((rbits & 0x7FFFFFFFu) == 0u && calculateFmacExactResultD(component, exactZero) && exactZero == 0.0)
++            {
++                const bool negative = std::signbit(exactZero);
++                const uint32_t zbits = negative ? 0x80000000u : 0u;
++                std::memcpy(&result[component], &zbits, sizeof(zbits));
++                laneFlags[component] = static_cast<uint8_t>(0x1u | (negative ? 0x2u : 0u));
++                continue;
++            }
++        }
+         long double exactResult = 0.0L;
+         if (calculateFmacExactResult(component, exactResult))
+         {
+@@ -639,6 +656,189 @@
+     return true;
+ }
+ 
++bool VU1Interpreter::calculateFmacExactResultD(uint32_t component,
++                                               double &result) const
++{
++    const uint32_t upper = m_currentUpperInstruction;
++    const uint8_t op = static_cast<uint8_t>(upper & 0x3Fu);
++    const uint8_t special = op >= 0x3Cu
++                                ? static_cast<uint8_t>((upper & 3u) | ((upper >> 4) & 0x7Cu))
++                                : 0xFFu;
++    const uint8_t fs = FS(upper);
++    const uint8_t ft = FT(upper);
++
++    const auto operand = [this](float value)
++    {
++        return static_cast<double>(normalizeOperand(value));
++    };
++    const auto vs = [&](uint32_t lane)
++    {
++        return operand(m_state.vf[fs][lane]);
++    };
++    const auto vt = [&](uint32_t lane)
++    {
++        return operand(m_state.vf[ft][lane]);
++    };
++    const auto acc = [&](uint32_t lane)
++    {
++        return operand(m_state.acc[lane]);
++    };
++
++    const double q = operand(m_state.q);
++    const double i = operand(m_state.i);
++
++    if (op < 0x3Cu)
++    {
++        if (op <= 0x03u)
++            result = vs(component) + vt(op & 3u);
++        else if (op <= 0x07u)
++            result = vs(component) - vt(op & 3u);
++        else if (op <= 0x0Bu)
++            result = acc(component) + vs(component) * vt(op & 3u);
++        else if (op <= 0x0Fu)
++            result = acc(component) - vs(component) * vt(op & 3u);
++        else if (op >= 0x18u && op <= 0x1Bu)
++            result = vs(component) * vt(op & 3u);
++        else
++        {
++            switch (op)
++            {
++            case 0x1Cu:
++                result = vs(component) * q;
++                break;
++            case 0x1Eu:
++                result = vs(component) * i;
++                break;
++            case 0x20u:
++                result = vs(component) + q;
++                break;
++            case 0x21u:
++                result = acc(component) + vs(component) * q;
++                break;
++            case 0x22u:
++                result = vs(component) + i;
++                break;
++            case 0x23u:
++                result = acc(component) + vs(component) * i;
++                break;
++            case 0x24u:
++                result = vs(component) - q;
++                break;
++            case 0x25u:
++                result = acc(component) - vs(component) * q;
++                break;
++            case 0x26u:
++                result = vs(component) - i;
++                break;
++            case 0x27u:
++                result = acc(component) - vs(component) * i;
++                break;
++            case 0x28u:
++                result = vs(component) + vt(component);
++                break;
++            case 0x29u:
++                result = acc(component) + vs(component) * vt(component);
++                break;
++            case 0x2Au:
++                result = vs(component) * vt(component);
++                break;
++            case 0x2Cu:
++                result = vs(component) - vt(component);
++                break;
++            case 0x2Du:
++                result = acc(component) - vs(component) * vt(component);
++                break;
++            case 0x2Eu:
++            {
++                static constexpr uint8_t left[4] = {1u, 2u, 0u, 3u};
++                static constexpr uint8_t right[4] = {2u, 0u, 1u, 3u};
++                result = component == 3u
++                             ? 0.0
++                             : acc(component) - vs(left[component]) * vt(right[component]);
++                break;
++            }
++            default:
++                return false;
++            }
++        }
++        return true;
++    }
++
++    if (special <= 0x03u)
++        result = vs(component) + vt(special & 3u);
++    else if (special <= 0x07u)
++        result = vs(component) - vt(special & 3u);
++    else if (special <= 0x0Bu)
++        result = acc(component) + vs(component) * vt(special & 3u);
++    else if (special <= 0x0Fu)
++        result = acc(component) - vs(component) * vt(special & 3u);
++    else if (special >= 0x18u && special <= 0x1Bu)
++        result = vs(component) * vt(special & 3u);
++    else
++    {
++        switch (special)
++        {
++        case 0x1Cu:
++            result = vs(component) * q;
++            break;
++        case 0x1Eu:
++            result = vs(component) * i;
++            break;
++        case 0x20u:
++            result = vs(component) + q;
++            break;
++        case 0x21u:
++            result = acc(component) + vs(component) * q;
++            break;
++        case 0x22u:
++            result = vs(component) + i;
++            break;
++        case 0x23u:
++            result = acc(component) + vs(component) * i;
++            break;
++        case 0x24u:
++            result = vs(component) - q;
++            break;
++        case 0x25u:
++            result = acc(component) - vs(component) * q;
++            break;
++        case 0x26u:
++            result = vs(component) - i;
++            break;
++        case 0x27u:
++            result = acc(component) - vs(component) * i;
++            break;
++        case 0x28u:
++            result = vs(component) + vt(component);
++            break;
++        case 0x29u:
++            result = acc(component) + vs(component) * vt(component);
++            break;
++        case 0x2Au:
++            result = vs(component) * vt(component);
++            break;
++        case 0x2Cu:
++            result = vs(component) - vt(component);
++            break;
++        case 0x2Du:
++            result = acc(component) - vs(component) * vt(component);
++            break;
++        case 0x2Eu:
++        {
++            static constexpr uint8_t left[4] = {1u, 2u, 0u, 3u};
++            static constexpr uint8_t right[4] = {2u, 0u, 1u, 3u};
++            result = component == 3u
++                         ? 0.0
++                         : vs(left[component]) * vt(right[component]);
++            break;
++        }
++        default:
++            return false;
++        }
++    }
++    return true;
++}
++
+ uint8_t VU1Interpreter::normalizeFmacExactResult(float &value,
+                                                   long double exactResult) const
+ {
+@@ -726,6 +926,11 @@
+         const int destMask = ((dest >> 3) & 1) | (((dest >> 2) & 1) << 1) | (((dest >> 1) & 1) << 2) | ((dest & 1) << 3);
+         if ((inRangeMask & destMask) == destMask)
+             return (signMask & destMask) != 0 ? 0x2u : 0u;
++        // Lanes whose product is exactly zero (an operand is +-0) report Z and the product's sign.
++        const __m128 zero = _mm_setzero_ps();
++        const int zeroOperand = _mm_movemask_ps(_mm_or_ps(_mm_cmpeq_ps(_mm_loadu_ps(left), zero), _mm_cmpeq_ps(_mm_loadu_ps(right), zero)));
++        if (((inRangeMask | zeroOperand) & destMask) == destMask)
++            return ((signMask & destMask) != 0 ? 0x2u : 0u) | ((zeroOperand & destMask) != 0 ? 0x1u : 0u);
+     }
+     for (uint32_t component = 0; component < 4u; ++component)
+     {
+@@ -839,7 +1044,8 @@
+ {
+     uint8_t laneFlags[4]{};
+     normalizeFmacResult(result, dest, laneFlags);
+-    updateFmacFlags(laneFlags, dest, calculateFmacProductSticky(dest));
++    if (m_flagsNeeded)
++        updateFmacFlags(laneFlags, dest, calculateFmacProductSticky(dest));
+     applyDest(dst, result, dest);
+ }
+ 
+@@ -847,7 +1053,8 @@
+ {
+     uint8_t laneFlags[4]{};
+     normalizeFmacResult(result, dest, laneFlags);
+-    updateFmacFlags(laneFlags, dest, calculateFmacProductSticky(dest));
++    if (m_flagsNeeded)
++        updateFmacFlags(laneFlags, dest, calculateFmacProductSticky(dest));
+     applyDestAcc(result, dest);
+ }
+ 
+@@ -2056,6 +2263,60 @@
+     run(vuCode, codeSize, vuData, dataSize, gs, memory, maxCycles);
+ }
+ 
++bool VU1Interpreter::flagsReachable(const uint8_t *vuCode, uint32_t codeSize, uint32_t startPc) const
++{
++    if (const char *env = std::getenv("PS2X_VU_MACELIDE"); env && env[0] == '0')
++        return true;
++    const uint32_t pairs = codeSize / 8u;
++    std::vector<uint8_t> seen(pairs, 0u);
++    // (pair index, single): a single entry is a delay-slot pair that runs on its own (after B/BAL or an E-bit).
++    std::vector<std::pair<uint32_t, bool>> work{{(startPc & microAddressMask()) / 8u, false}};
++    while (!work.empty())
++    {
++        uint32_t idx = work.back().first;
++        const bool single = work.back().second;
++        work.pop_back();
++        for (;;)
++        {
++            if (idx >= pairs || seen[idx])
++                break;
++            seen[idx] = 1u;
++            uint32_t lower = 0, upper = 0;
++            std::memcpy(&lower, vuCode + idx * 8u, 4);
++            std::memcpy(&upper, vuCode + idx * 8u + 4u, 4);
++            const bool iBit = (upper & 0x80000000u) != 0u;
++            const bool eBit = (upper & 0x40000000u) != 0u;
++            const uint32_t op = (lower >> 25) & 0x7Fu;
++            if (!iBit)
++            {
++                if (op == 0x14u || op == 0x16u || op == 0x17u || op == 0x18u || op == 0x1Au || op == 0x1Bu)
++                    return true; // FSEQ/FSAND/FSOR/FMEQ/FMAND/FMOR
++                if (op == 0x24u || op == 0x25u)
++                    return true; // JR/JALR: target unknown
++            }
++            if (single)
++                break;
++            if (!iBit && (op == 0x20u || op == 0x21u || (op >= 0x28u && op <= 0x2Fu)))
++            {
++                const int32_t imm = static_cast<int32_t>(lower << 21) >> 21;
++                work.push_back({static_cast<uint32_t>(static_cast<int32_t>(idx) + 1 + imm) % pairs, false});
++                if (op == 0x20u || op == 0x21u)
++                {
++                    work.push_back({idx + 1u, true});
++                    break;
++                }
++            }
++            if (eBit)
++            {
++                work.push_back({idx + 1u, true});
++                break;
++            }
++            ++idx;
++        }
++    }
++    return false;
++}
++
+ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
+                          uint8_t *vuData, uint32_t dataSize,
+                          GS &gs, PS2Memory *memory, uint32_t maxCycles)
+@@ -2075,6 +2336,17 @@
+     // Micro memory can't change while a program runs (MPG uploads come from VIF1, which waits
+     // for VU1), so the decoded-cache generation only needs reading once.
+     const uint64_t codeGeneration = memory ? (m_unit == Unit::VU1 ? memory->getVU1CodeGeneration() : memory->getVU0CodeGeneration()) : 0u;
++    if (m_unit == Unit::VU1 && memory)
++    {
++        if (codeGeneration != m_flagScanGeneration || m_state.pc != m_flagScanPc)
++        {
++            m_flagScanGeneration = codeGeneration;
++            m_flagScanPc = m_state.pc;
++            m_flagsNeeded = flagsReachable(vuCode, codeSize, m_state.pc);
++        }
++    }
++    else
++        m_flagsNeeded = true;
+     while (m_cycle < budgetEnd && !m_stopRequested)
+     {
+         if (m_state.pc + 8u > codeSize)
+diff -ruN a/ps2xRuntime/src/lib/vu/ps2_vu1_upper.cpp b/ps2xRuntime/src/lib/vu/ps2_vu1_upper.cpp
+--- a/ps2xRuntime/src/lib/vu/ps2_vu1_upper.cpp	2026-11-28 20:39:20.202762820 +0000
++++ b/ps2xRuntime/src/lib/vu/ps2_vu1_upper.cpp	2026-11-28 20:39:20.202813771 +0000
+@@ -131,7 +131,8 @@
+                 for (uint32_t c = 0; c < 4u; ++c)
+                     laneFlags[c] = ((signs >> c) & 1) != 0 ? 0x2u : 0u;
+                 const uint32_t sticky = productSum && (_mm_movemask_ps(product) & destMask) != 0 ? 0x2u : 0u;
+-                updateFmacFlags(laneFlags, dest, sticky);
++                if (m_flagsNeeded)
++                    updateFmacFlags(laneFlags, dest, sticky);
+                 alignas(16) float out[4];
+                 _mm_store_ps(out, r);
+                 applyDest(op >= 0x3Cu ? m_state.acc : vd, out, dest);

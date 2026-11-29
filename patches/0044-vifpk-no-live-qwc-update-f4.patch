@@ -1,0 +1,74 @@
+diff -ru a/ps2xRuntime/src/lib/Kernel/Stubs/GS.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/GS.cpp
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/GS.cpp	2026-11-28 16:20:36.596697092 +0000
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/GS.cpp	2026-11-28 16:20:36.645697095 +0000
+@@ -1,10 +1,15 @@
+ #include "Common.h"
++#include <atomic>
+ #include "GS.h"
+ #include "ps2_log.h"
+ #include "runtime/gs/ps2_gs_common.h"
+ #include "runtime/gs/ps2_gs_psmct16.h"
+ #include "runtime/ee_scheduler.h"
+ 
++// Keep the open DMA tag's QWC up to date as the HLE packet functions add data (see
++// refreshPacketBuilderPendingCount). Turned off per game in game_overrides.cpp; F4 toggles it.
++std::atomic<bool> g_ps2xVifPkLiveCount{true};
++
+ namespace ps2_stubs
+ {
+     namespace
+@@ -229,6 +234,12 @@
+ 
+         void refreshPacketBuilderPendingCount(uint8_t *rdram, PS2Runtime *runtime, uint32_t stateAddr)
+         {
++            // The real libvifpk never updates an open tag's QWC while data is added; its close routine
++            // adds the size once. Games whose own close code is recompiled (not HLE) turn this off.
++            if (!g_ps2xVifPkLiveCount.load(std::memory_order_relaxed))
++            {
++                return;
++            }
+             uint32_t currentAddr = 0u;
+             uint32_t pendingCountAddr = 0u;
+             if (!tryReadWordFromGuest(rdram, runtime, stateAddr, currentAddr) ||
+diff -ru a/ps2xRuntime/src/lib/game_overrides.cpp b/ps2xRuntime/src/lib/game_overrides.cpp
+--- a/ps2xRuntime/src/lib/game_overrides.cpp	2026-11-28 16:20:36.603697092 +0000
++++ b/ps2xRuntime/src/lib/game_overrides.cpp	2026-11-28 16:20:36.646697095 +0000
+@@ -204,7 +204,8 @@
+     }
+ }
+ 
+-// F4 in ps2_runtime.cpp toggles it.
++extern std::atomic<bool> g_ps2xVifPkLiveCount; // Kernel/Stubs/GS.cpp
++// Double-close guard in onimusha3VifPkTerminate (see below).
+ std::atomic<uint32_t> g_onimusha3VifPkFix{1};
+ 
+ namespace
+@@ -468,6 +469,11 @@
+         // IPU still-image decode (one macroblock strip per call) for full-screen images.
+         runtime.replaceFunction(0x0028CE60u, &onimusha3DecodeIpuStrip);
+ 
++        // Only sceVif1PkAddGsAD, sceVif1PkOpenDirectCode and sceVif1PkCloseGifTag are HLE in this game;
++        // its own Cnt/Ret/Call/Terminate (0x102578, 0x102748, 0x102520...) are recompiled and add the packet
++        // size to the tag when they close it. The HLE functions' live QWC update doubled every packet
++        // that used them (the shadow-pass CNT got 96 instead of 48 and the VIF1 chain walk stopped there).
++        g_ps2xVifPkLiveCount.store(false);
+         // Packet library tag close (see onimusha3VifPkTerminate).
+         runtime.replaceFunction(0x00102520u, &onimusha3VifPkTerminate);
+ 
+diff -ru a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp	2026-11-28 16:20:36.613697093 +0000
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp	2026-11-28 16:20:36.646697095 +0000
+@@ -2853,9 +2853,10 @@
+         });
+         if (IsKeyPressed(KEY_F4))
+         {
+-            extern std::atomic<uint32_t> g_onimusha3VifPkFix;
+-            const uint32_t now = g_onimusha3VifPkFix.fetch_xor(1u) ^ 1u;
+-            std::cout << "[vifpk] F4: double-close fix " << (now ? "ON" : "OFF") << std::endl;
++            extern std::atomic<bool> g_ps2xVifPkLiveCount;
++            const bool live = !g_ps2xVifPkLiveCount.load();
++            g_ps2xVifPkLiveCount.store(live);
++            std::cout << "[vifpk] F4: packet count fix " << (live ? "OFF (HLE live QWC update on)" : "ON (live QWC update off)") << std::endl;
+         }
+         if (IsKeyPressed(KEY_F9))
+         {

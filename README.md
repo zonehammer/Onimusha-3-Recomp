@@ -231,16 +231,114 @@ keeping it constant means a new stub binding recompiles a few files instead of a
   rendering problems. F5 skips the post-process framebuffer copies, F6 the `T8H`/`T4HL`/`T4HH` palette-lookup
   draws, F7 the FIX-factor additive blends. Each press is logged as `[gsdebug]`.
 
+- `0043-vifpk-tag-double-close-fix-f4.patch`: fixes the white flashing and the clipped scene in the first
+  cutscene. The game's packet library closes each DMA tag by adding the packet size to the tag's QWC
+  (0x102520). The shadow-pass `CNT` tag was being closed twice per frame (QWC 96 instead of 48), so the
+  VIF1 chain walk landed on data and stopped early: the shadow pass, the post-processing and the
+  end-of-frame packet that resets SCISSOR_1 to 512x224 were never sent, and the next frame drew the world
+  through the 254x222 shadow-map scissor. 0x102520 is now a host copy that never adds to the same tag
+  twice and logs each double close as `[vifpk]` with the callers. F4 turns the fix off and on.
+
+- `0044-vifpk-no-live-qwc-update-f4.patch`: **the real fix for the white flashing / clipped first cutscene.**
+  The runtime's HLE packet functions (`sceVif1PkAddGsAD`, `sceVif1PkOpenDirectCode`,
+  `sceVif1PkCloseGifTag`) kept the open DMA tag's QWC up to date as data was added. That only works when
+  every libvifpk function is HLE. In this game only those three are; its own Cnt/Ret/Terminate code is
+  recompiled and, like the real library, adds the packet size to the tag when it closes it. Every packet
+  that used the HLE functions got twice its real QWC (the shadow-pass CNT 96 instead of 48), the VIF1
+  chain walk landed on data and stopped, and the rest of each frame was lost. The live update is now off
+  for this game (`g_ps2xVifPkLiveCount`, Kernel/Stubs/GS.cpp). F4 turns it back on, for comparison.
+
+- `0045-vifpk-remove-double-close-guard.patch`: removes 0043's host copy of 0x102520. With 0044 the game's
+  own close is right, and 0043's guard skipped real additions when a tag address was reused a frame later.
+
+- `0046-parallel-gs-gpu-renderer-f2.patch`: the GPU renderer. [paraLLEl-GS](https://github.com/Arntzen-Software/parallel-gs)
+  (Arntzen Software, LGPL-3.0-or-later) emulates the PS2 GS in Vulkan compute with an exact copy of GS memory,
+  the way RetroArch's lrps2 core uses it. Integration modelled on BT3-Recomp's. Every GIF packet, the stubs'
+  register writes and the fast image uploads go to it as well as to the software GS; at each vsync it scans
+  out the display (PMODE/DISPFB/DISPLAY), the frame is read back and shown. **F2** switches between it and the
+  software GS. `PS2X_PGS=0` turns it off; `PS2X_PGS_SSAA=2|4|8|16` super-samples. It is only built when the
+  checkout exists: run `6_get_parallel_gs.bat` once (downloads it to
+  `tools\PS2Recomp\ps2xRuntime\third_party\parallel-gs`), then `4b_quick_rebuild.bat`. No Vulkan SDK is needed,
+  only a Vulkan driver (any current NVIDIA/AMD/Intel driver). If Vulkan can't start, the software GS is used.
+
+- `0047-overlays-compile-4-at-a-time.patch` (build): the recompiled overlay files are compiled unoptimised (`/Od`,
+  without the `/O2` precompiled header, which would override it), 8 at a time; the huge movie-player (`area108`) and
+  `main_extra` overlays one at a time. Optimising them took 10+ GB of RAM per file. The build scripts also use the
+  64-bit compiler (`PreferredToolArchitecture=x64`), close compilers left over from a stopped build and delete
+  empty `.obj` files it left behind.
+- `0048-perf-overlay-f3.patch`, `0049-perf-split-vu1-and-gs.patch` (debug): **F3** shows game speed, present rate
+  and where the time goes (VU1 worker, VU1 programs, GS packets, GPU renderer); the same line goes to
+  `run_log.txt` every 2 s as `[perf]`. Result: 3D runs at 15-20% speed and 85% of the time is the VU1 interpreter.
+- `0050-vu1-program-dump-and-stats.patch` (debug): every distinct VU1 microprogram is written once to
+  `ps2_debug_dumps\vu1prog_<hash>.bin`, its entry points are logged and `[vu1prog]` lines give its cost.
+- `0051-vu1-batch-capture-f11.patch` (debug): **F12** also records the next 600 VU1 runs (state and data memory
+  before/after, GS packets kicked) to `ps2_debug_dumps\vu1_batches.bin`, for replaying them offline through the
+  interpreter: the replay matches the capture bit for bit.
+- `0052-vu1-zero-fastpath-and-mac-elision.patch`: VU1 interpreter 1.56x faster on the captured cutscene batches,
+  with identical GS output and data memory. (1) Results that are exactly zero no longer take the long-double
+  exact path (a double recomputation decides it exactly), and zero products are handled in the sticky-flag fast
+  path. (2) MAC/status flags are only computed when code reachable from the entry point can read them
+  (FSEQ/FSAND/FSOR/FMEQ/FMAND/FMOR); the three hottest programs never do. `PS2X_VU_MACELIDE=0` turns it off.
+
+- `0053-vu1-fmac-exact-zero-lanes.patch`: lanes whose exact result is known without the long-double path (an
+  operand is zero, an add/sub cancels exactly, a zero product leaves acc unchanged) stay on the interpreter's
+  4-lane FMAC fast path, with exactly the same results and flags (verified with MAC/status compared). With 0052:
+  2.0x faster VU1 on the captured batches (70.5 -> 35.1 us per batch).
+- `0054-vu1-static-recompiler-f1.patch`: static VU1 recompiler. The 15 VU1 programs the game uploads are
+  compiled ahead of time into C++ (`ps2_vu1_compiled.inc`, made by `vu1rig/gen` from the dumped program images):
+  each pair runs the interpreter's own instruction code with the instruction word fixed at compile time, the
+  same cycle timing and scoreboard, and only the stall checks that can ever stall. Anything unusual (E-bit, D/T
+  bits, a jump into the middle of a block) goes back to the interpreter. Chosen by the hash of the uploaded code,
+  so a program it doesn't know just runs on the interpreter. Bit-exact with the interpreter on the captured
+  batches (state, flags, data memory, GS packets) and on 13,200 randomised runs of all 15 programs. 4.5x faster
+  than the original interpreter on the captured batches (70.5 -> 15.5 us per batch). **F1** switches between
+  compiled and interpreter in game; the F3 overlay shows which is on. `PS2X_VU1_COMPILED=0` turns it off at start.
+  Changes `ps2_vu1.h` once (so this build recompiles everything); new programs later only rebuild the VU file.
+
+- `0055-recomp-64bit-branch-compares.patch` (recompiler): BLTZ/BGEZ/BLEZ/BGTZ and their likely/link forms
+  tested only bits 31:0 of the register; the R5900 tests all 64 bits. That broke 64-bit code such as libgcc's
+  soft-float doubles (`__adddf3` got the sign of a negative 64-bit fraction wrong, so 0.125 + -0.75 gave 1.375),
+  which corrupted the cutscene camera curves and put characters behind the camera. Found by running the game's
+  own translated camera-curve code offline on a PCSX2 savestate's memory. Needs the full regenerate
+  (2_build_tools, 3_recompile, 3b_recompile_overlays, 4_build_runtime).
+- `0056-vif-v4-5-unpack-shifts.patch`: VIF UNPACK V4-5 must expand each 5-bit field with `<< 3` and the 1-bit
+  field with `<< 7`. The game packs skinning weights this way; without the shifts they summed to 1/8 and every
+  blended vertex collapsed towards the world origin (stretched characters and flag).
+- `0057-vu1-timing-resolved-fast-programs.patch`: timing-resolved VU1 programs (`ps2_vu1_fast.inc`, made by
+  `vu1rig/gen/gen2.py`, see `vu1rig/gen/README_gen2.md`). The generator simulates the interpreter's timing
+  (interlock stalls, Q/MAC/clip pipelines, branch delay slots, the VI branch hazard, XGKICK) at build time along
+  every path, specialising on pipeline state, and emits straight C++ with no per-cycle bookkeeping; MAC flags are
+  only computed where a flag read can see them and operand normalisation is skipped for registers proven clean.
+  Whole programs run this way from a clean pipeline state; anything else uses the 0054 path. Bit-exact with the
+  interpreter on 1,200 captured batches (state, data memory, GS packets; unread MAC/status flags aside).
+  About 4x faster than 0054 on those batches (9.9 -> 2.5 us per run). VU1 files only (quick rebuild).
+- `0058-vu1-fast-all-programs-insert-toggle-f12-sampling.patch`: fast versions of all 15 programs (BAL/JR
+  subroutines and data-dependent XGKICK stalls handled), the VU1 toggle moved from F1 (which also opens the
+  debug panel) to **Insert**, and F12 now samples up to 150 runs of every VU1 program into `vu1_batches.bin`
+  instead of the next 600 runs in a row. `PS2X_VU1_FAST=0` turns only the fast programs off.
+
+- `0059-vu1-fast-vf0-reset-and-exact-mac.patch`: two fast-path bugs that garbled the picture in gameplay. Results
+  thrown away into vf0 (e.g. an OPMSUB cross product for a backface test) left vf0 wrong until the end of the
+  program, because the generated code didn't restore vf0 after the pair the way run() does; and MAC flags were
+  read back from the destination register, which for vf0 is never written. vf0 is now restored after any pair
+  that can write it, and the few FMACs whose flags a flag read can see run the interpreter's own code with flags
+  on. Verified against 2,700 captured runs of all 15 programs (incl. a gameplay capture) and 621 fuzzed runs:
+  identical to the interpreter. 2.9x faster than the 0054 path on the gameplay capture.
+
 ### Debug keys (patches 0031-0042)
 
 | Key | What it does |
 |---|---|
+| Insert | VU1 programs: fast/compiled (default) / interpreter (patches 0054, 0057, 0058; was F1) |
+| F2 | GPU renderer (paraLLEl-GS) / software GS (patch 0046) |
+| F4 | Packet count fix on/off (patch 0044, on by default) |
+| F3 | Performance overlay (patch 0048) |
 | F5 / F6 / F7 | Skip post-process copies / palette-lookup draws / FIX additive blends (toggle) |
 | F8 | Capture the first clipped VU1 batch |
 | F9 | GS frame dump (`gs_frame_dump.txt`) |
 | F10 | Memory snapshot (`ps2_debug_dumps\snapshot\`) |
 | F11 | VU1 trace (`ps2_debug_dumps\vu1_trace.txt`) |
-| F12 | Everything at once: DMA chain log, VU1 trace, GS dump, snapshot |
+| F12 | Everything at once: DMA chain log, VU1 trace, GS dump, snapshot, VU1 batches (150 per program) |
 
 The `test_A_gs2.bat`, `test_B_vifsync.bat` and `test_C_safe.bat` launchers run the game with
 `PS2X_GS_THREADS=2`, `PS2X_VIF1_SYNC=1`, or both of `PS2X_GS_THREADS=1` and `PS2X_VIF1_SYNC=1`, writing

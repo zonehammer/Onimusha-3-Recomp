@@ -1,0 +1,161 @@
+diff -ru a/ps2xRuntime/src/lib/game_overrides.cpp b/ps2xRuntime/src/lib/game_overrides.cpp
+--- a/ps2xRuntime/src/lib/game_overrides.cpp	2026-11-28 16:10:51.271660649 +0000
++++ b/ps2xRuntime/src/lib/game_overrides.cpp	2026-11-28 16:10:51.298660651 +0000
+@@ -15,7 +15,8 @@
+ #include <filesystem>
+ #include <iostream>
+ #include <mutex>
+-#include <optional>
++#include <optional>
++#include <unordered_map>
+ #include <vector>
+ 
+ namespace
+@@ -203,6 +204,9 @@
+     }
+ }
+ 
++// F4 in ps2_runtime.cpp toggles it.
++std::atomic<uint32_t> g_onimusha3VifPkFix{1};
++
+ namespace
+ {
+     uint8_t *guestPtr(uint8_t *rdram, uint32_t address, uint32_t bytes)
+@@ -280,6 +284,111 @@
+                       });
+     }
+ 
++    // Onimusha 3 packet library (libvifpk style, in the ELF at 0x102500-0x102DB8). 0x102520 closes the DMA
++    // tag that is still open (state+8): it pads the current pointer (state+0) to a qword with zero
++    // words, adds ((current - tag) >> 4) - 1 to the tag's QWC, clears state+8, stores the new current
++    // pointer and returns it in v0. This host copy does exactly that, but never adds to the same tag
++    // twice: in the first cutscene the shadow-pass CNT tag (0xE43340 / 0xE46700) is closed twice every
++    // frame, its QWC becomes 96 instead of 48, the VIF1 chain walk lands on data and ends early, and
++    // the rest of the frame (shadow pass, post-processing, the end-of-frame SCISSOR reset) is lost.
++    // The next frame then draws the whole world through the 254x222 shadow-map scissor.
++    // F4 toggles the fix (on by default). Double closes are logged as [vifpk] with the callers.
++    struct Onimusha3ClosedTag
++    {
++        uint32_t value;
++        uint32_t ra;
++        uint32_t parentRa;
++    };
++    std::unordered_map<uint32_t, Onimusha3ClosedTag> g_onimusha3ClosedTags; // EE thread only
++    uint64_t g_onimusha3DoubleCloses = 0;
++    uint64_t g_onimusha3NonzeroOpen = 0;
++
++    // Sets a GPR to a sign-extended 32-bit value, as the R5900 does for 32-bit results.
++    inline void setGpr32(R5900Context *ctx, int reg, uint32_t value)
++    {
++        ctx->r[reg] = _mm_set_epi64x(0, static_cast<int64_t>(static_cast<int32_t>(value)));
++    }
++
++    void onimusha3VifPkTerminate(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++    {
++        (void)runtime;
++        const uint32_t state = getRegU32(ctx, 4);
++        const uint32_t ra = getRegU32(ctx, 31);
++        uint32_t *st = reinterpret_cast<uint32_t *>(guestPtr(rdram, state, 12u));
++        if (!st)
++        {
++            ctx->pc = ra;
++            return;
++        }
++        uint32_t cur = st[0];
++        const uint32_t tag = st[2];
++        while ((cur & 0xCu) != 0u)
++        {
++            if (uint32_t *w = reinterpret_cast<uint32_t *>(guestPtr(rdram, cur, 4u)))
++            {
++                *w = 0u;
++            }
++            cur += 4u;
++        }
++        uint32_t tagValue = 0u;
++        if (tag != 0u)
++        {
++            if (uint32_t *tp = reinterpret_cast<uint32_t *>(guestPtr(rdram, tag, 4u)))
++            {
++                const uint32_t add = static_cast<uint32_t>(static_cast<int32_t>(cur - tag) >> 4) - 1u;
++                uint32_t parentRa = 0u;
++                if (const uint32_t *q = reinterpret_cast<const uint32_t *>(guestPtr(rdram, getRegU32(ctx, 29) + 0x20u, 4u)))
++                {
++                    parentRa = *q;
++                }
++                const auto it = g_onimusha3ClosedTags.find(tag);
++                const bool again = add != 0u && it != g_onimusha3ClosedTags.end() && it->second.value == *tp;
++                const bool skip = again && g_onimusha3VifPkFix.load(std::memory_order_relaxed) != 0u;
++                if (again)
++                {
++                    ++g_onimusha3DoubleCloses;
++                    if (g_onimusha3DoubleCloses <= 32u || (g_onimusha3DoubleCloses % 2000u) == 0u)
++                    {
++                        std::cout << "[vifpk] tag 0x" << std::hex << tag << " closed twice (#" << std::dec
++                                  << g_onimusha3DoubleCloses << "): value=0x" << std::hex << *tp << " +" << std::dec
++                                  << add << " cur=0x" << std::hex << cur << " ra=0x" << ra << " parentRa=0x"
++                                  << parentRa << " | first close ra=0x" << it->second.ra << " parentRa=0x"
++                                  << it->second.parentRa << std::dec << (skip ? " -> second add SKIPPED" : " -> added (fix off)")
++                                  << std::endl;
++                    }
++                }
++                else if (add != 0u && (*tp & 0xFFFFu) != 0u && ((*tp >> 28) & 7u) == 1u)
++                {
++                    // A CNT tag that already had a QWC when it was closed (opened with a non-zero size).
++                    ++g_onimusha3NonzeroOpen;
++                    if (g_onimusha3NonzeroOpen <= 16u)
++                    {
++                        std::cout << "[vifpk] CNT tag 0x" << std::hex << tag << " closed with existing QWC: value=0x" << *tp
++                                  << " +" << std::dec << add << " ra=0x" << std::hex << ra << " parentRa=0x" << parentRa
++                                  << std::dec << std::endl;
++                    }
++                }
++                if (!skip)
++                {
++                    *tp += add;
++                }
++                tagValue = *tp;
++                if (g_onimusha3ClosedTags.size() > 65536u)
++                {
++                    g_onimusha3ClosedTags.clear();
++                }
++                g_onimusha3ClosedTags[tag] = Onimusha3ClosedTag{*tp, ra, parentRa};
++            }
++        }
++        st[2] = 0u;
++        st[0] = cur;
++        setGpr32(ctx, 5, cur);
++        setGpr32(ctx, 6, tag);
++        setGpr32(ctx, 3, tagValue);
++        setGpr32(ctx, 2, cur);
++        ctx->pc = ra;
++    }
++
+     // Onimusha 3 movies. The CRI Sofdec player (MWSFD/PS2EE 2.91) lives in code overlay
+     // area108.bin; the game starts a movie with mwPlyStartAfs(handle, 1, AFS file id). Movie data
+     // would be streamed by the IOP and decoded by the IPU, neither of which is emulated, so the
+@@ -359,6 +468,9 @@
+         // IPU still-image decode (one macroblock strip per call) for full-screen images.
+         runtime.replaceFunction(0x0028CE60u, &onimusha3DecodeIpuStrip);
+ 
++        // Packet library tag close (see onimusha3VifPkTerminate).
++        runtime.replaceFunction(0x00102520u, &onimusha3VifPkTerminate);
++
+         // FMVs (CRI Sofdec in overlay area108.bin) are played on the host.
+         ps2xRegisterOverlayOverride(kOnimusha3MovieModule, kMwPlyStartAfs, &onimusha3MwPlyStartAfs);
+         ps2xRegisterOverlayOverride(kOnimusha3MovieModule, kMwSfdGetStat, &onimusha3MwSfdGetStat);
+diff -ru a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp	2026-11-28 16:10:51.285660650 +0000
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp	2026-11-28 16:10:51.298660651 +0000
+@@ -2851,6 +2851,12 @@
+ 
+             }
+         });
++        if (IsKeyPressed(KEY_F4))
++        {
++            extern std::atomic<uint32_t> g_onimusha3VifPkFix;
++            const uint32_t now = g_onimusha3VifPkFix.fetch_xor(1u) ^ 1u;
++            std::cout << "[vifpk] F4: double-close fix " << (now ? "ON" : "OFF") << std::endl;
++        }
+         if (IsKeyPressed(KEY_F9))
+         {
+             ps2xRequestGsFrameDump();

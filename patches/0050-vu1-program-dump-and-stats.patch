@@ -1,0 +1,138 @@
+diff -ruN a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp	2026-11-28 20:07:47.454996075 +0000
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp	2026-11-28 20:07:47.493996077 +0000
+@@ -190,6 +190,7 @@
+ #include <algorithm>
+ #include <array>
+ #include <cstring>
++#include <filesystem>
+ #include <limits>
+ #include <chrono>
+ #include <atomic>
+@@ -712,6 +713,100 @@
+ std::atomic<uint64_t> g_ps2xPerfVu1Us{0};
+ std::atomic<uint64_t> g_ps2xPerfGsUs{0};
+ 
++// [vu1prog] Which VU1 microprograms run and how long they take, for the static VU1 recompiler. Each distinct
++// 16 KB code image is written once to ps2_debug_dumps/vu1prog_<hash>.bin, each entry point is logged once, and
++// the [perf] report lists the time per program. Runs on whichever thread executes VU1 (one at a time).
++namespace
++{
++    struct Vu1ProgStat
++    {
++        uint64_t hash = 0;
++        std::atomic<uint64_t> runs{0};
++        std::atomic<uint64_t> us{0};
++        uint32_t entries[16] = {};
++        uint32_t entryCount = 0;
++    };
++    Vu1ProgStat g_vu1Progs[64];
++    std::atomic<uint32_t> g_vu1ProgCount{0};
++    uint64_t g_vu1ProgGen = ~0ull;
++    int g_vu1ProgCur = -1;
++
++    int vu1ProgCurrent(PS2Memory &mem, uint32_t startPc)
++    {
++        const uint64_t gen = mem.getVU1CodeGeneration();
++        if (gen != g_vu1ProgGen || g_vu1ProgCur < 0)
++        {
++            g_vu1ProgGen = gen;
++            const uint8_t *code = mem.getVU1Code();
++            uint64_t h = 1469598103934665603ull;
++            for (uint32_t i = 0; i < PS2_VU1_CODE_SIZE; ++i)
++                h = (h ^ code[i]) * 1099511628211ull;
++            int idx = -1;
++            const uint32_t n = g_vu1ProgCount.load();
++            for (uint32_t i = 0; i < n; ++i)
++                if (g_vu1Progs[i].hash == h)
++                    idx = static_cast<int>(i);
++            if (idx < 0 && n < 64u)
++            {
++                idx = static_cast<int>(n);
++                g_vu1Progs[n].hash = h;
++                g_vu1ProgCount.store(n + 1u);
++                std::error_code ec;
++                std::filesystem::create_directories("ps2_debug_dumps", ec);
++                char name[96];
++                std::snprintf(name, sizeof(name), "ps2_debug_dumps/vu1prog_%016llx.bin", static_cast<unsigned long long>(h));
++                if (FILE *f = std::fopen(name, "wb"))
++                {
++                    std::fwrite(code, 1, PS2_VU1_CODE_SIZE, f);
++                    std::fclose(f);
++                }
++                std::cout << "[vu1prog] new program " << name << " (code upload " << gen << ")" << std::endl;
++            }
++            g_vu1ProgCur = idx;
++        }
++        if (g_vu1ProgCur >= 0)
++        {
++            Vu1ProgStat &p = g_vu1Progs[g_vu1ProgCur];
++            bool known = false;
++            for (uint32_t i = 0; i < p.entryCount; ++i)
++                known = known || p.entries[i] == startPc;
++            if (!known && p.entryCount < 16u)
++            {
++                p.entries[p.entryCount++] = startPc;
++                std::cout << "[vu1prog] " << std::hex << p.hash << " entry 0x" << startPc << std::dec << std::endl;
++            }
++        }
++        return g_vu1ProgCur;
++    }
++
++    struct Vu1ProgScope
++    {
++        int idx;
++        std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
++        Vu1ProgScope(PS2Memory &mem, uint32_t startPc) : idx(vu1ProgCurrent(mem, startPc)) {}
++        ~Vu1ProgScope()
++        {
++            if (idx < 0)
++                return;
++            g_vu1Progs[idx].runs.fetch_add(1, std::memory_order_relaxed);
++            g_vu1Progs[idx].us.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count()),
++                                         std::memory_order_relaxed);
++        }
++    };
++
++    void vu1ProgReport()
++    {
++        const uint32_t n = g_vu1ProgCount.load();
++        for (uint32_t i = 0; i < n; ++i)
++        {
++            const uint64_t runs = g_vu1Progs[i].runs.exchange(0);
++            const uint64_t us = g_vu1Progs[i].us.exchange(0);
++            if (runs)
++                std::cout << "[vu1prog] " << std::hex << g_vu1Progs[i].hash << std::dec << ": " << runs << " runs, " << us / 1000 << " ms" << std::endl;
++        }
++    }
++}
++
+ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint32_t &outHeight)
+ {
+     static uint64_t s_lastPresentationTick = std::numeric_limits<uint64_t>::max();
+@@ -1032,7 +1127,7 @@
+                                          m_vu1.state().tBitEnabled =
+                                              (cpuContext->vu0_fbrst & (1u << 11)) != 0u;
+                                      }
+-                                     Vu1TraceScope trace("MSCAL", m_vu1, startPC, top); Ps2PerfTimer vu1Perf(g_ps2xPerfVu1Us);
++                                     Vu1TraceScope trace("MSCAL", m_vu1, startPC, top); Vu1ProgScope vu1Prog(m_memory, startPC); Ps2PerfTimer vu1Perf(g_ps2xPerfVu1Us);
+                                      const uint32_t capStartPc = startPC;
+                                      const uint32_t capTex0 = g_ps2xGsLastTex0Tbp.load(std::memory_order_relaxed);
+                                      const uint64_t capVtx0 = g_ps2xGsVertexKicks.load(std::memory_order_relaxed);
+@@ -1073,7 +1168,7 @@
+                                          m_vu1.state().tBitEnabled =
+                                              (cpuContext->vu0_fbrst & (1u << 11)) != 0u;
+                                      }
+-                                     Vu1TraceScope trace("MSCNT", m_vu1, m_vu1.state().pc, top); Ps2PerfTimer vu1Perf(g_ps2xPerfVu1Us);
++                                     Vu1TraceScope trace("MSCNT", m_vu1, m_vu1.state().pc, top); Vu1ProgScope vu1Prog(m_memory, m_vu1.state().pc); Ps2PerfTimer vu1Perf(g_ps2xPerfVu1Us);
+                                      const uint32_t capStartPc = m_vu1.state().pc;
+                                      const uint32_t capTex0 = g_ps2xGsLastTex0Tbp.load(std::memory_order_relaxed);
+                                      const uint64_t capVtx0 = g_ps2xGsVertexKicks.load(std::memory_order_relaxed);
+@@ -3045,6 +3140,7 @@
+                 std::snprintf(s_perfText[1], sizeof(s_perfText[1]), "VU1/VIF1 worker busy %.0f%% (VU1 programs %.0f%%, GS packets %.0f%%)  game waiting on VU1 %.0f%%", vu1, vu1Prog, gsParse, eeWait);
+                 std::snprintf(s_perfText[2], sizeof(s_perfText[2]), "GPU renderer (CPU side) %.0f%%   renderer: %s", pgs, ps2x_pgs::presenting() ? "paraLLEl-GS (F2)" : "software (F2)");
+                 std::snprintf(s_perfText[3], sizeof(s_perfText[3]), "F3 hides this");
++                vu1ProgReport();
+                 std::cout << "[perf] " << s_perfText[0] << " | " << s_perfText[1] << " | " << s_perfText[2] << std::endl;
+                 s_perfT0 = perfNow;
+                 s_perfTick0 = tick;

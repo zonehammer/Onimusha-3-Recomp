@@ -1,0 +1,23 @@
+diff -ru a/ps2xRuntime/src/lib/game_overrides.cpp b/ps2xRuntime/src/lib/game_overrides.cpp
+--- a/ps2xRuntime/src/lib/game_overrides.cpp	2026-11-28 16:27:14.574721870 +0000
++++ b/ps2xRuntime/src/lib/game_overrides.cpp	2026-11-28 16:27:14.587721871 +0000
+@@ -310,7 +310,7 @@
+         ctx->r[reg] = _mm_set_epi64x(0, static_cast<int64_t>(static_cast<int32_t>(value)));
+     }
+ 
+-    void onimusha3VifPkTerminate(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++    [[maybe_unused]] void onimusha3VifPkTerminate(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
+         (void)runtime;
+         const uint32_t state = getRegU32(ctx, 4);
+@@ -475,7 +475,9 @@
+         // that used them (the shadow-pass CNT got 96 instead of 48 and the VIF1 chain walk stopped there).
+         g_ps2xVifPkLiveCount.store(false);
+         // Packet library tag close (see onimusha3VifPkTerminate).
+-        runtime.replaceFunction(0x00102520u, &onimusha3VifPkTerminate);
++        // Not registered any more: with the live QWC update off (patch 0044) the game's own close is
++        // correct, and the double-close guard misfired when a tag address was reused the next frame.
++        // runtime.replaceFunction(0x00102520u, &onimusha3VifPkTerminate);
+ 
+         // FMVs (CRI Sofdec in overlay area108.bin) are played on the host.
+         ps2xRegisterOverlayOverride(kOnimusha3MovieModule, kMwPlyStartAfs, &onimusha3MwPlyStartAfs);

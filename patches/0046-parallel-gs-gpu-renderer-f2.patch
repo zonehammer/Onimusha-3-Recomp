@@ -1,0 +1,753 @@
+diff -ruN a/ps2xRuntime/CMakeLists.txt b/ps2xRuntime/CMakeLists.txt
+--- a/ps2xRuntime/CMakeLists.txt	2026-11-28 16:39:07.934766285 +0000
++++ b/ps2xRuntime/CMakeLists.txt	2026-11-28 16:39:07.978766288 +0000
+@@ -523,6 +523,24 @@
+ )
+ 
+ target_link_libraries(ps2_runtime PUBLIC ps2_host_backend ffmpeg ps2_iop)
++
++# paraLLEl-GS (Vulkan compute GS by Arntzen Software, LGPL-3.0-or-later): built in when the checkout exists
++# (get it with 6_get_parallel_gs.bat in the Onimusha-3-Recomp folder). Its sources link statically; the
++# Vulkan loader is opened at run time (volk), so no Vulkan SDK is needed. -DPS2X_DISABLE_PGS=ON skips it.
++set(PS2X_PGS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/parallel-gs" CACHE PATH "paraLLEl-GS checkout")
++option(PS2X_DISABLE_PGS "Do not build the paraLLEl-GS backend" OFF)
++if (NOT PS2X_DISABLE_PGS AND EXISTS "${PS2X_PGS_DIR}/CMakeLists.txt" AND EXISTS "${PS2X_PGS_DIR}/Granite/third_party/volk/volk.c")
++    set(PARALLEL_GS_STANDALONE ON CACHE BOOL "" FORCE)
++    # Same C runtime as the rest of the build (paraLLEl-GS would pick the static one otherwise).
++    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
++    add_subdirectory("${PS2X_PGS_DIR}" "${CMAKE_BINARY_DIR}/parallel-gs" EXCLUDE_FROM_ALL)
++    target_sources(ps2_runtime PRIVATE src/lib/gs/ps2_gs_pgs.cpp)
++    target_link_libraries(ps2_runtime PUBLIC parallel-gs)
++    target_compile_definitions(ps2_runtime PUBLIC PS2X_HAVE_PGS=1)
++    message(STATUS "[pgs] paraLLEl-GS backend enabled from ${PS2X_PGS_DIR}")
++else()
++    message(STATUS "[pgs] paraLLEl-GS backend not built (no complete checkout at ${PS2X_PGS_DIR}, or PS2X_DISABLE_PGS)")
++endif()
+ target_link_libraries(ps2EntryRunner
+     PRIVATE
+     ps2_runtime
+diff -ruN a/ps2xRuntime/include/runtime/gs/ps2_gs_pgs.h b/ps2xRuntime/include/runtime/gs/ps2_gs_pgs.h
+--- a/ps2xRuntime/include/runtime/gs/ps2_gs_pgs.h	1970-01-01 00:00:00.000000000 +0000
++++ b/ps2xRuntime/include/runtime/gs/ps2_gs_pgs.h	2026-11-28 19:25:15.059837160 +0000
+@@ -0,0 +1,46 @@
++#pragma once
++// paraLLEl-GS backend: the PS2 GS emulated in Vulkan compute (Arntzen Software, LGPL-3.0-or-later,
++// https://github.com/Arntzen-Software/parallel-gs). Built in when ps2xRuntime/third_party/parallel-gs is
++// present (PS2X_HAVE_PGS). It is fed the same GIF packet stream as the software GS, keeps its own exact copy
++// of GS memory, and at every vsync scans out the display the way the PS2's CRTC does; the frame is read back
++// and shown instead of the software GS's frame. F2 switches between the two. PS2X_PGS=0 turns it off,
++// PS2X_PGS_SSAA=1|2|4|8|16 sets super-sampling.
++#include <cstdint>
++#include <vector>
++
++namespace ps2x_pgs
++{
++#if defined(PS2X_HAVE_PGS)
++    // The privileged GS registers (GSRegisters: pmode .. bgcolor, 15 x uint64_t in hardware order).
++    void setPrivRegs(const uint64_t *regs);
++    // The GIF path (0 = PATH1, 1 = PATH2, 2 = PATH3) of the next gifTransfer on this thread. Each path keeps its
++    // own GIFtag/IMAGE state in the GS: a PATH1 packet can arrive in the middle of a PATH3 IMAGE transfer.
++    void setPacketPath(uint32_t path);
++    // One GIF packet (whole GIFtags, any path), in stream order.
++    void gifTransfer(const uint8_t *data, uint32_t sizeBytes);
++    // A general register written outside a packet (sceGs stubs): sent as an A+D packet.
++    void writeRegister(uint8_t regAddr, uint64_t value);
++    // An image upload that bypassed the packet path (fast GIF DMA): sent as BITBLTBUF/TRXPOS/TRXREG/TRXDIR + IMAGE.
++    void uploadImage(uint64_t bitbltbuf, uint64_t trxpos, uint64_t trxreg, uint64_t trxdir,
++                     const uint8_t *data, uint32_t sizeBytes);
++    // Present thread, once per guest vsync: flush, scan out, read the frame back.
++    void onVsync();
++    // Present thread: the newest frame (RGBA8, w x h). False when nothing new arrived.
++    bool takeFrame(std::vector<uint8_t> &rgba, uint32_t &w, uint32_t &h);
++    // True while the backend is up and its frames are shown (F2 toggles).
++    bool presenting();
++    void setPresenting(bool on);
++    bool available();
++#else
++    inline void setPrivRegs(const uint64_t *) {}
++    inline void setPacketPath(uint32_t) {}
++    inline void gifTransfer(const uint8_t *, uint32_t) {}
++    inline void writeRegister(uint8_t, uint64_t) {}
++    inline void uploadImage(uint64_t, uint64_t, uint64_t, uint64_t, const uint8_t *, uint32_t) {}
++    inline void onVsync() {}
++    inline bool takeFrame(std::vector<uint8_t> &, uint32_t &, uint32_t &) { return false; }
++    inline bool presenting() { return false; }
++    inline void setPresenting(bool) {}
++    inline bool available() { return false; }
++#endif
++}
+diff -ruN a/ps2xRuntime/src/lib/gs/gs_frontend.cpp b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
+--- a/ps2xRuntime/src/lib/gs/gs_frontend.cpp	2026-11-28 16:39:07.953766286 +0000
++++ b/ps2xRuntime/src/lib/gs/gs_frontend.cpp	2026-11-28 19:36:29.973879181 +0000
+@@ -1,6 +1,7 @@
+ #include "runtime/ps2_vif1_async.h"
+ #include <cstdlib>
+ #include "runtime/gs/gs_frontend.h"
++#include "runtime/gs/ps2_gs_pgs.h"
+ #include "runtime/gs/gs_cpu_backend.h"
+ #include "gs_threaded_backend.h"
+ #include "ps2_log.h"
+@@ -203,6 +204,7 @@
+     m_localMemoryStorage = vram;
+     m_localMemorySize = vramSize;
+     m_privRegs = privRegs;
++    ps2x_pgs::setPrivRegs(reinterpret_cast<const uint64_t *>(privRegs)); // pmode .. bgcolor, hardware order
+     if (!m_backend)
+         m_backend = makeDefaultRasterBackend();
+     m_backend->Initialize(vram, vramSize);
+@@ -743,6 +745,8 @@
+     if (!data || sizeBytes < 16 || !m_backend)
+         return;
+ 
++    ps2x_pgs::gifTransfer(data, sizeBytes); // the GPU renderer gets every packet as-is
++
+     if (tryProcessNativeImageUploadPacket(data, sizeBytes))
+         return;
+ 
+@@ -886,6 +890,7 @@
+ {
+     ps2_vif1_async::waitIdle(); // EE-side GS access: let queued VIF1/VU1 work land first
+     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
++    ps2x_pgs::uploadImage(bitbltbuf, trxpos, trxreg, trxdir, data, sizeBytes);
+     uploadImageNativeUnlocked(bitbltbuf, trxpos, trxreg, trxdir, data, sizeBytes);
+ }
+ 
+@@ -1165,6 +1170,7 @@
+ {
+     ps2_vif1_async::waitIdle(); // EE-side GS access: let queued VIF1/VU1 work land first
+     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
++    ps2x_pgs::writeRegister(regAddr, value);
+     writeRegisterUnlocked(regAddr, value);
+ }
+ 
+@@ -1681,7 +1687,9 @@
+ 
+     if (drawing && m_backend)
+     {
+-        bool debugSkipDraw = false;
++        // While the GPU renderer (paraLLEl-GS) is on screen the software rasteriser would only burn CPU: skip its
++        // draws. Register state, uploads and read-backs still go through it, so F2 back to it works from the next frame.
++        bool debugSkipDraw = ps2x_pgs::presenting();
+         if (const uint32_t skip = g_ps2xGsDebugSkip.load(std::memory_order_relaxed))
+         {
+             const GSContext &dc = m_ctx[m_prim.ctxt ? 1 : 0];
+@@ -1698,7 +1706,7 @@
+                 skipDraw = true;
+             if ((skip & 4u) && m_prim.abe && ((dc.alpha >> 4) & 3u) == 2u)
+                 skipDraw = true;
+-            debugSkipDraw = skipDraw;
++            debugSkipDraw = debugSkipDraw || skipDraw;
+         }
+         if (!debugSkipDraw)
+         {
+diff -ruN a/ps2xRuntime/src/lib/gs/ps2_gif_arbiter.cpp b/ps2xRuntime/src/lib/gs/ps2_gif_arbiter.cpp
+--- a/ps2xRuntime/src/lib/gs/ps2_gif_arbiter.cpp	2026-11-28 19:25:15.027837158 +0000
++++ b/ps2xRuntime/src/lib/gs/ps2_gif_arbiter.cpp	2026-11-28 19:25:15.050837159 +0000
+@@ -1,4 +1,5 @@
+ #include "runtime/gs/ps2_gif_arbiter.h"
++#include "runtime/gs/ps2_gs_pgs.h"
+ #include <algorithm>
+ #include <cstring>
+ 
+@@ -57,6 +58,7 @@
+         auto &pkt = m_queue[i];
+         if (!pkt.data.empty())
+         {
++            ps2x_pgs::setPacketPath(static_cast<uint32_t>(pkt.pathId) - 1u); // per-path GIF state in the GPU renderer
+             m_processFn(pkt.data.data(), static_cast<uint32_t>(pkt.data.size()));
+         }
+     }
+diff -ruN a/ps2xRuntime/src/lib/gs/ps2_gs_pgs.cpp b/ps2xRuntime/src/lib/gs/ps2_gs_pgs.cpp
+--- a/ps2xRuntime/src/lib/gs/ps2_gs_pgs.cpp	1970-01-01 00:00:00.000000000 +0000
++++ b/ps2xRuntime/src/lib/gs/ps2_gs_pgs.cpp	2026-11-28 19:33:02.223866246 +0000
+@@ -0,0 +1,507 @@
++// paraLLEl-GS backend, see runtime/gs/ps2_gs_pgs.h. Based on the integration in BT3-Recomp
++// (z3xox/BT3-Recomp, ps2xRuntime/src/lib/ps2_gs_pgs.cpp), reduced to what this runtime needs.
++#include "runtime/gs/ps2_gs_pgs.h"
++
++#include "gs_interface.hpp"
++#include "device.hpp"
++#include "context.hpp"
++#include "thread_id.hpp"
++
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <thread>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++
++using namespace Vulkan;
++using namespace ParallelGS;
++
++namespace
++{
++    struct State
++    {
++        std::mutex mtx;
++        bool inited = false;
++        bool failed = false;
++        Context ctx;
++        Device device;
++        GSInterface iface;
++        const uint64_t *priv = nullptr;
++        // Two readback slots: each vsync copies the scanout into one and takes the other once its fence has
++        // signalled, so the present thread never waits for the GPU.
++        struct Slot
++        {
++            BufferHandle buf;
++            Fence fence;
++            ImageHandle image;
++            uint32_t w = 0, h = 0;
++            VkFormat fmt = VK_FORMAT_UNDEFINED;
++            bool pending = false;
++        } slots[2];
++        uint32_t slotIdx = 0;
++        uint64_t skippedBusy = 0, skippedLocked = 0;
++        std::vector<uint8_t> frame;
++        uint32_t frameW = 0, frameH = 0;
++        bool frameFresh = false;
++        uint32_t field = 0;
++        uint64_t packets = 0, vsyncs = 0, noImage = 0;
++        std::vector<uint8_t> scratch;
++        std::vector<uint8_t> filtered;
++        uint32_t imageLeft[3] = {}; // per path: IMAGE qwords still to come in its next packet (split IMAGE transfers)
++        uint64_t readbacksDropped = 0;
++        uint32_t badTags = 0;
++        uint64_t syntheticTags = 0;
++    };
++
++    // Copy of the packet with every TRXDIR = 1 (VRAM -> host read-back) turned into a NOP register write.
++    // paraLLEl-GS stalled forever on this game's read-backs; the software GS answers them for the game.
++    const uint8_t *dropReadbacks(State &s, uint32_t path, const uint8_t *data, uint32_t &size)
++    {
++        size &= ~15u;
++        bool copied = false;
++        uint32_t off = 0;
++        uint32_t &imageLeft = s.imageLeft[path];
++        if (imageLeft)
++        {
++            const uint32_t take = std::min<uint32_t>(imageLeft, size / 16u);
++            imageLeft -= take;
++            off = take * 16u;
++        }
++        while (off + 16u <= size)
++        {
++            uint64_t lo, hi;
++            std::memcpy(&lo, data + off, 8);
++            std::memcpy(&hi, data + off + 8, 8);
++            off += 16u;
++            const uint32_t nloop = uint32_t(lo & 0x7FFFu);
++            const uint32_t flg = uint32_t((lo >> 58) & 3u);
++            uint32_t nreg = uint32_t((lo >> 60) & 0xFu);
++            if (nreg == 0u)
++                nreg = 16u;
++            if (flg < 2u && nloop != 0u)
++            {
++                const uint64_t need = flg == 0u ? uint64_t(nloop) * nreg * 16u : ((uint64_t(nloop) * nreg + 1u) / 2u) * 16u;
++                if (need > size - off && s.badTags < 24u)
++                {
++                    ++s.badTags;
++                    std::printf("[pgs] SUSPECT GIFtag path %u at +%u of %u bytes: %016llx %016llx (needs %llu bytes)\n",
++                                path + 1u, off - 16u, size, static_cast<unsigned long long>(lo), static_cast<unsigned long long>(hi),
++                                static_cast<unsigned long long>(need));
++                    std::fflush(stdout);
++                }
++            }
++            if (flg == 0u)
++            {
++                for (uint32_t l = 0; l < nloop && off + 16u <= size; ++l)
++                    for (uint32_t r = 0; r < nreg && off + 16u <= size; ++r, off += 16u)
++                    {
++                        if (((hi >> (4u * r)) & 0xFu) != 0xEu)
++                            continue;
++                        uint64_t v, a;
++                        std::memcpy(&v, data + off, 8);
++                        std::memcpy(&a, data + off + 8, 8);
++                        if ((a & 0xFFu) == 0x53u && (v & 3u) == 1u)
++                        {
++                            if (!copied)
++                            {
++                                s.filtered.assign(data, data + size);
++                                copied = true;
++                            }
++                            const uint64_t nop = 0x7Fu;
++                            std::memcpy(s.filtered.data() + off + 8, &nop, 8);
++                            ++s.readbacksDropped;
++                        }
++                    }
++            }
++            else if (flg == 1u)
++            {
++                off += ((nloop * nreg + 1u) / 2u) * 16u;
++            }
++            else
++            {
++                const uint32_t avail = (size - off) / 16u;
++                if (nloop > avail)
++                {
++                    imageLeft = nloop - avail;
++                    off = size;
++                }
++                else
++                    off += nloop * 16u;
++            }
++        }
++        return copied ? s.filtered.data() : data;
++    }
++
++    State &st()
++    {
++        static State *s = new State; // never destroyed: other threads may still be feeding it at exit
++        return *s;
++    }
++
++    std::atomic<bool> g_presenting{true};
++    std::atomic<bool> g_up{false};
++    thread_local uint32_t t_packetPath = 2u;
++
++    // Watchdog: which backend call is running and since when. If one takes over 2 s it is logged, so a stall
++    // shows up in run_log.txt with its place instead of just "not responding".
++    std::atomic<const char *> g_stage{nullptr};
++    std::atomic<int64_t> g_stageSinceMs{0};
++    int64_t nowMs()
++    {
++        return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
++    }
++    struct StageScope
++    {
++        explicit StageScope(const char *name)
++        {
++            g_stageSinceMs.store(nowMs());
++            g_stage.store(name);
++        }
++        ~StageScope() { g_stage.store(nullptr); }
++    };
++    void startWatchdog()
++    {
++        std::thread([]
++                    {
++                        int64_t lastReport = 0;
++                        for (;;)
++                        {
++                            std::this_thread::sleep_for(std::chrono::milliseconds(500));
++                            const char *stage = g_stage.load();
++                            const int64_t since = g_stageSinceMs.load();
++                            const int64_t now = nowMs();
++                            if (stage && now - since > 2000 && now - lastReport >= 5000)
++                            {
++                                std::printf("[pgs] WATCHDOG: stuck in %s for %lld ms\n", stage, static_cast<long long>(now - since));
++                                std::fflush(stdout);
++                                lastReport = now;
++                            }
++                        }
++                    })
++            .detach();
++    }
++
++    void registerThread()
++    {
++        // Granite keys per-thread command pools by a registered index. Every caller is serialised by
++        // State::mtx, so they all share index 0.
++        static thread_local bool t_registered = false;
++        if (!t_registered)
++        {
++            Util::register_thread_index(0);
++            t_registered = true;
++        }
++    }
++
++    bool initLocked(State &s)
++    {
++        if (s.inited)
++            return true;
++        if (s.failed)
++            return false;
++        s.failed = true; // until it works
++        const char *env = std::getenv("PS2X_PGS");
++        if (env && env[0] == '0')
++        {
++            std::printf("[pgs] PS2X_PGS=0: paraLLEl-GS off, using the software GS\n");
++            return false;
++        }
++        registerThread();
++        if (!Context::init_loader(nullptr))
++        {
++            std::printf("[pgs] Vulkan loader not found -- using the software GS\n");
++            return false;
++        }
++        s.ctx.set_num_thread_indices(1);
++        if (!s.ctx.init_instance_and_device(nullptr, 0, nullptr, 0,
++                                            CONTEXT_CREATION_ENABLE_PUSH_DESCRIPTOR_BIT |
++                                                CONTEXT_CREATION_ENABLE_DESCRIPTOR_HEAP_BIT |
++                                                CONTEXT_CREATION_ENABLE_DESCRIPTOR_BUFFER_BIT))
++        {
++            std::printf("[pgs] Vulkan device creation failed -- using the software GS\n");
++            return false;
++        }
++        s.device.set_context(s.ctx);
++        s.device.init_frame_contexts(4);
++
++        GSOptions opts = {};
++        opts.vram_size = 4u * 1024u * 1024u;
++        int ssaa = 1;
++        if (const char *v = std::getenv("PS2X_PGS_SSAA"))
++            ssaa = std::atoi(v);
++        opts.super_sampling = ssaa >= 16 ? SuperSampling::X16 : ssaa >= 8 ? SuperSampling::X8 : ssaa >= 4 ? SuperSampling::X4 : ssaa >= 2 ? SuperSampling::X2 : SuperSampling::X1;
++        if (!s.iface.init(&s.device, opts))
++        {
++            std::printf("[pgs] paraLLEl-GS init failed -- using the software GS\n");
++            return false;
++        }
++        // The game's VRAM read-backs are served by the software GS; this backend must never wait for one.
++        Hacks hacks = {};
++        hacks.unsynced_readbacks = true;
++        s.iface.set_hacks(hacks);
++        s.failed = false;
++        s.inited = true;
++        g_up.store(true);
++        startWatchdog();
++        std::printf("[pgs] paraLLEl-GS up on %s (ssaa %d). F2 switches between it and the software GS.\n",
++                    s.device.get_gpu_properties().deviceName, ssaa);
++        std::fflush(stdout);
++        return true;
++    }
++
++    void put64(uint8_t *p, uint64_t v) { std::memcpy(p, &v, 8); }
++    uint64_t gifTag(uint32_t nloop, bool eop, uint32_t flg, uint32_t nreg)
++    {
++        return uint64_t(nloop & 0x7FFFu) | (uint64_t(eop ? 1u : 0u) << 15) | (uint64_t(flg & 3u) << 58) | (uint64_t(nreg & 0xFu) << 60);
++    }
++}
++
++namespace ps2x_pgs
++{
++    bool available() { return g_up.load(std::memory_order_relaxed); }
++    bool presenting() { return g_presenting.load(std::memory_order_relaxed) && g_up.load(std::memory_order_relaxed); }
++    void setPresenting(bool on) { g_presenting.store(on); }
++
++    void setPacketPath(uint32_t path) { t_packetPath = path; }
++
++    void setPrivRegs(const uint64_t *regs)
++    {
++        State &s = st();
++        std::lock_guard<std::mutex> lk(s.mtx);
++        s.priv = regs;
++    }
++
++    void gifTransfer(const uint8_t *data, uint32_t sizeBytes)
++    {
++        if (!data || sizeBytes < 16u)
++            return;
++        State &s = st();
++        std::lock_guard<std::mutex> lk(s.mtx);
++        registerThread();
++        if (!initLocked(s))
++            return;
++        StageScope stage("gif_transfer");
++        const uint32_t path = t_packetPath <= 2u ? t_packetPath : 2u;
++        t_packetPath = 2u;
++        uint32_t size = sizeBytes & ~15u;
++        // Our VIF1 code continues an IMAGE transfer that spans DMA chunks by putting a made-up IMAGE GIFtag in front
++        // of each further chunk (the software GS parses every packet on its own). The real GS - and paraLLEl-GS -
++        // is still inside the first IMAGE transfer and would take that tag as pixel data, putting the stream one
++        // qword out of step. Strip it.
++        if (s.imageLeft[path] != 0u && size >= 32u)
++        {
++            uint64_t lo;
++            std::memcpy(&lo, data, 8);
++            if (((lo >> 58) & 3u) == 2u && uint32_t(lo & 0x7FFFu) == (size - 16u) / 16u)
++            {
++                data += 16;
++                size -= 16u;
++                ++s.syntheticTags;
++            }
++        }
++        const uint8_t *pkt = dropReadbacks(s, path, data, size);
++        s.iface.gif_transfer(path, pkt, size);
++        ++s.packets;
++    }
++
++    void writeRegister(uint8_t regAddr, uint64_t value)
++    {
++        // Straight into the register file, not as a GIF packet: a packet here could land in the middle of a
++        // PATH3 IMAGE transfer and be taken as pixel data, putting the whole stream out of step.
++        if (regAddr >= 0x80u)
++            return;
++        State &s = st();
++        std::lock_guard<std::mutex> lk(s.mtx);
++        registerThread();
++        if (!initLocked(s))
++            return;
++        StageScope stage("write_register");
++        s.iface.write_register(static_cast<RegisterAddr>(regAddr), value);
++    }
++
++    void uploadImage(uint64_t bitbltbuf, uint64_t trxpos, uint64_t trxreg, uint64_t trxdir,
++                     const uint8_t *data, uint32_t sizeBytes)
++    {
++        if (!data || sizeBytes == 0u)
++            return;
++        State &s = st();
++        std::lock_guard<std::mutex> lk(s.mtx);
++        registerThread();
++        if (!initLocked(s))
++            return;
++        const uint32_t qwords = (sizeBytes + 15u) / 16u;
++        const uint32_t chunks = (qwords + 0x7FFEu) / 0x7FFFu;
++        s.scratch.assign(16u * 5u + size_t(chunks) * 16u + size_t(qwords) * 16u, 0u);
++        uint8_t *p = s.scratch.data();
++        put64(p, gifTag(4u, false, 0u, 1u));
++        put64(p + 8, 0xEu);
++        const uint64_t regs[4][2] = {{bitbltbuf, 0x50u}, {trxpos, 0x51u}, {trxreg, 0x52u}, {trxdir, 0x53u}};
++        for (int i = 0; i < 4; ++i)
++        {
++            put64(p + 16 + i * 16, regs[i][0]);
++            put64(p + 24 + i * 16, regs[i][1]);
++        }
++        p += 80;
++        uint32_t left = qwords;
++        const uint8_t *src = data;
++        uint32_t srcLeft = sizeBytes;
++        while (left)
++        {
++            const uint32_t n = left > 0x7FFFu ? 0x7FFFu : left;
++            left -= n;
++            put64(p, gifTag(n, left == 0u, 2u, 0u));
++            put64(p + 8, 0u);
++            p += 16;
++            const uint32_t bytes = (srcLeft < n * 16u) ? srcLeft : n * 16u;
++            std::memcpy(p, src, bytes);
++            src += bytes;
++            srcLeft -= bytes;
++            p += size_t(n) * 16u;
++        }
++        StageScope stage("gif_transfer (image upload)");
++        s.iface.gif_transfer(2u, s.scratch.data(), size_t(p - s.scratch.data()));
++        ++s.packets;
++    }
++
++    void consumeSlotLocked(State &s, State::Slot &slot)
++    {
++        const auto *src = static_cast<const uint32_t *>(s.device.map_host_buffer(*slot.buf, MEMORY_ACCESS_READ_BIT));
++        const size_t n = size_t(slot.w) * slot.h;
++        s.frame.resize(n * 4u);
++        uint32_t *dst = reinterpret_cast<uint32_t *>(s.frame.data());
++        if (slot.fmt == VK_FORMAT_B8G8R8A8_UNORM || slot.fmt == VK_FORMAT_B8G8R8A8_SRGB)
++        {
++            for (size_t i = 0; i < n; ++i)
++            {
++                const uint32_t px = src[i];
++                dst[i] = ((px >> 16) & 0xFFu) | (px & 0xFF00u) | ((px & 0xFFu) << 16) | 0xFF000000u;
++            }
++        }
++        else
++        {
++            for (size_t i = 0; i < n; ++i)
++                dst[i] = src[i] | 0xFF000000u;
++        }
++        s.device.unmap_host_buffer(*slot.buf, MEMORY_ACCESS_READ_BIT);
++        s.frameW = slot.w;
++        s.frameH = slot.h;
++        s.frameFresh = true;
++        slot.pending = false;
++        slot.fence.reset();
++        slot.image.reset();
++    }
++
++    void onVsync()
++    {
++        State &s = st();
++        // Never block the window thread: if a packet is being processed right now, skip this vsync.
++        std::unique_lock<std::mutex> lk(s.mtx, std::try_to_lock);
++        if (!lk.owns_lock())
++        {
++            ++s.skippedLocked;
++            return;
++        }
++        registerThread();
++        if (!initLocked(s))
++            return;
++
++        // Take any finished readback first (non-blocking).
++        for (auto &slot : s.slots)
++            if (slot.pending && slot.fence && slot.fence->wait_timeout(0))
++                consumeSlotLocked(s, slot);
++
++        State::Slot &slot = s.slots[s.slotIdx];
++        if (slot.pending)
++        {
++            ++s.skippedBusy; // the GPU has not finished the copy from two vsyncs ago: skip this one
++            return;
++        }
++
++        StageScope stage("vsync (flush + scanout)");
++        s.iface.flush();
++
++        // Privileged registers: PMODE, SMODE1, SMODE2, SRFSH, SYNCH1, SYNCH2, SYNCV, DISPFB1, DISPLAY1,
++        // DISPFB2, DISPLAY2, EXTBUF, EXTDATA, EXTWRITE, BGCOLOR (16 bytes apart in the GS).
++        auto &p = s.iface.get_priv_register_state();
++        if (s.priv)
++        {
++            for (int i = 0; i < 15; ++i)
++            {
++                uint64_t v = s.priv[i];
++                if (i == 1 && v == 0u)
++                    v = 0x0000000740814504ull; // SMODE1 never programmed: NTSC
++                std::memcpy(&p.qwords_lo[i * 2], &v, sizeof(v));
++            }
++        }
++
++        VSyncInfo info = {};
++        info.phase = (s.field ^= 1u);
++        info.dst_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
++        info.dst_stage = VK_PIPELINE_STAGE_2_COPY_BIT;
++        info.dst_access = VK_ACCESS_2_TRANSFER_READ_BIT;
++        info.force_progressive = true;
++        info.overscan = false;
++        info.anti_blur = true;
++        info.crtc_offsets = false;
++        info.adapt_to_internal_horizontal_resolution = false;
++        info.raw_circuit_scanout = true;
++        info.high_resolution_scanout = false;
++        info.skip_deinterlace = false;
++        ScanoutResult res = s.iface.vsync(info);
++        ++s.vsyncs;
++        if (!res.image)
++        {
++            ++s.noImage;
++            return;
++        }
++
++        const uint32_t w = res.image->get_width();
++        const uint32_t h = res.image->get_height();
++        if (!slot.buf || slot.w != w || slot.h != h)
++        {
++            BufferCreateInfo bi = {};
++            bi.size = VkDeviceSize(w) * h * 4u;
++            bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
++            bi.domain = BufferDomain::CachedHost;
++            slot.buf = s.device.create_buffer(bi);
++            slot.w = w;
++            slot.h = h;
++        }
++        slot.fmt = res.image->get_format();
++        auto cmd = s.device.request_command_buffer();
++        cmd->copy_image_to_buffer(*slot.buf, *res.image, 0, {}, {w, h, 1}, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1});
++        cmd->barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
++                     VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
++        Fence fence;
++        s.device.submit(cmd, &fence);
++        slot.fence = std::move(fence);
++        slot.image = res.image;
++        slot.pending = true;
++        s.slotIdx ^= 1u;
++
++        if ((s.vsyncs % 300u) == 1u)
++        {
++            std::printf("[pgs] vsync %llu: scanout %ux%u, %llu packets, no image %llu, skipped (GPU busy %llu, renderer busy %llu), read-backs dropped %llu, continuation tags stripped %llu\n",
++                        static_cast<unsigned long long>(s.vsyncs), w, h, static_cast<unsigned long long>(s.packets),
++                        static_cast<unsigned long long>(s.noImage), static_cast<unsigned long long>(s.skippedBusy),
++                        static_cast<unsigned long long>(s.skippedLocked), static_cast<unsigned long long>(s.readbacksDropped), static_cast<unsigned long long>(s.syntheticTags));
++            std::fflush(stdout);
++        }
++    }
++
++    bool takeFrame(std::vector<uint8_t> &rgba, uint32_t &w, uint32_t &h)
++    {
++        State &s = st();
++        std::lock_guard<std::mutex> lk(s.mtx);
++        if (!s.frameFresh)
++            return false;
++        rgba.swap(s.frame);
++        w = s.frameW;
++        h = s.frameH;
++        s.frameFresh = false;
++        return true;
++    }
++}
+diff -ruN a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp	2026-11-28 16:39:07.965766287 +0000
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp	2026-11-28 16:39:16.882766842 +0000
+@@ -173,6 +173,7 @@
+ }
+ #include "ps2_runtime_macros.h"
+ #include "runtime/gs/gs_frontend.h"
++#include "runtime/gs/ps2_gs_pgs.h"
+ #include "runtime/ee_scheduler.h"
+ #include "ThreadNaming.h"
+ #include "Kernel/Stubs/Audio.h"
+@@ -2851,6 +2852,12 @@
+ 
+             }
+         });
++        if (IsKeyPressed(KEY_F2) && ps2x_pgs::available())
++        {
++            const bool on = !ps2x_pgs::presenting();
++            ps2x_pgs::setPresenting(on);
++            std::cout << "[pgs] F2: showing " << (on ? "paraLLEl-GS (GPU)" : "the software GS") << std::endl;
++        }
+         if (IsKeyPressed(KEY_F4))
+         {
+             extern std::atomic<bool> g_ps2xVifPkLiveCount;
+@@ -2946,7 +2953,48 @@
+         }
+         uint32_t presentWidth = FB_WIDTH;
+         uint32_t presentHeight = DEFAULT_DISPLAY_HEIGHT;
+-        UploadFrame(frameTex, this, presentWidth, presentHeight);
++        // paraLLEl-GS: scan out once per guest vsync and show its frame instead of the software GS frame.
++        static Texture2D s_pgsTex{};
++        static uint32_t s_pgsW = 0u, s_pgsH = 0u;
++        static std::vector<uint8_t> s_pgsPixels;
++        static uint64_t s_pgsTick = std::numeric_limits<uint64_t>::max();
++        bool showPgs = false;
++        // Always scanned out (even while F2 shows the software GS) so the backend never sits on unflushed work.
++        if (true)
++        {
++            const uint64_t tick = eeScheduler().currentVSyncTick();
++            if (tick != s_pgsTick)
++            {
++                s_pgsTick = tick;
++                ps2x_pgs::onVsync(); // also brings the backend up on first use
++            }
++            uint32_t w = 0u, h = 0u;
++            if (ps2x_pgs::takeFrame(s_pgsPixels, w, h) && w && h)
++            {
++                if (w != s_pgsW || h != s_pgsH)
++                {
++                    if (s_pgsW)
++                        UnloadTexture(s_pgsTex);
++                    Image img = GenImageColor(static_cast<int>(w), static_cast<int>(h), BLACK);
++                    s_pgsTex = LoadTextureFromImage(img);
++                    UnloadImage(img);
++                    SetTextureFilter(s_pgsTex, TEXTURE_FILTER_BILINEAR);
++                    s_pgsW = w;
++                    s_pgsH = h;
++                }
++                UpdateTexture(s_pgsTex, s_pgsPixels.data());
++            }
++            showPgs = ps2x_pgs::presenting() && s_pgsW != 0u;
++        }
++        if (showPgs)
++        {
++            presentWidth = s_pgsW;
++            presentHeight = s_pgsH;
++        }
++        else
++        {
++            UploadFrame(frameTex, this, presentWidth, presentHeight);
++        }
+ 
+         BeginDrawing();
+         ClearBackground(BLACK);
+@@ -2963,7 +3011,7 @@
+             (screenHeight - dstHeight) * 0.5f,
+             dstWidth,
+             dstHeight};
+-        DrawTexturePro(frameTex, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
++        DrawTexturePro(showPgs ? s_pgsTex : frameTex, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
+         if (m_debugUiInitialized && m_debugUiDrawCallback)
+         {
+             m_debugUiDrawCallback(*this, m_debugUiUserData);

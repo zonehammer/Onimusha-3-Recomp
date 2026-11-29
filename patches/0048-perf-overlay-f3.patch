@@ -1,0 +1,171 @@
+diff -ruN a/ps2xRuntime/include/runtime/ps2_perf.h b/ps2xRuntime/include/runtime/ps2_perf.h
+--- a/ps2xRuntime/include/runtime/ps2_perf.h	1970-01-01 00:00:00.000000000 +0000
++++ b/ps2xRuntime/include/runtime/ps2_perf.h	2026-11-28 19:45:24.464912459 +0000
+@@ -0,0 +1,22 @@
++#pragma once
++// Performance counters for the F3 overlay and the [perf] log line (ps2_runtime.cpp).
++// All times are microseconds accumulated since the last report.
++#include <atomic>
++#include <chrono>
++#include <cstdint>
++
++extern std::atomic<uint64_t> g_ps2xPerfVif1BusyUs;   // VIF1/VU1 worker running jobs
++extern std::atomic<uint64_t> g_ps2xPerfEeWaitVif1Us; // game threads blocked waiting for the VIF1/VU1 worker
++extern std::atomic<uint64_t> g_ps2xPerfPgsUs;        // inside the paraLLEl-GS backend (packets + vsync)
++
++struct Ps2PerfTimer
++{
++    std::atomic<uint64_t> &sink;
++    std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
++    explicit Ps2PerfTimer(std::atomic<uint64_t> &s) : sink(s) {}
++    ~Ps2PerfTimer()
++    {
++        sink.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count()),
++                       std::memory_order_relaxed);
++    }
++};
+diff -ruN a/ps2xRuntime/src/lib/gs/ps2_gs_pgs.cpp b/ps2xRuntime/src/lib/gs/ps2_gs_pgs.cpp
+--- a/ps2xRuntime/src/lib/gs/ps2_gs_pgs.cpp	2026-11-28 19:45:24.454912458 +0000
++++ b/ps2xRuntime/src/lib/gs/ps2_gs_pgs.cpp	2026-11-28 19:45:24.472912459 +0000
+@@ -1,6 +1,7 @@
+ // paraLLEl-GS backend, see runtime/gs/ps2_gs_pgs.h. Based on the integration in BT3-Recomp
+ // (z3xox/BT3-Recomp, ps2xRuntime/src/lib/ps2_gs_pgs.cpp), reduced to what this runtime needs.
+ #include "runtime/gs/ps2_gs_pgs.h"
++#include "runtime/ps2_perf.h"
+ 
+ #include "gs_interface.hpp"
+ #include "device.hpp"
+@@ -284,6 +285,7 @@
+         if (!initLocked(s))
+             return;
+         StageScope stage("gif_transfer");
++        Ps2PerfTimer perf(g_ps2xPerfPgsUs);
+         const uint32_t path = t_packetPath <= 2u ? t_packetPath : 2u;
+         t_packetPath = 2u;
+         uint32_t size = sizeBytes & ~15u;
+@@ -319,6 +321,7 @@
+         if (!initLocked(s))
+             return;
+         StageScope stage("write_register");
++        Ps2PerfTimer perf(g_ps2xPerfPgsUs);
+         s.iface.write_register(static_cast<RegisterAddr>(regAddr), value);
+     }
+ 
+@@ -362,6 +365,7 @@
+             p += size_t(n) * 16u;
+         }
+         StageScope stage("gif_transfer (image upload)");
++        Ps2PerfTimer perf(g_ps2xPerfPgsUs);
+         s.iface.gif_transfer(2u, s.scratch.data(), size_t(p - s.scratch.data()));
+         ++s.packets;
+     }
+@@ -421,6 +425,7 @@
+         }
+ 
+         StageScope stage("vsync (flush + scanout)");
++        Ps2PerfTimer perf(g_ps2xPerfPgsUs);
+         s.iface.flush();
+ 
+         // Privileged registers: PMODE, SMODE1, SMODE2, SRFSH, SYNCH1, SYNCH2, SYNCV, DISPFB1, DISPLAY1,
+diff -ruN a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp	2026-11-28 19:45:24.425912456 +0000
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp	2026-11-28 19:45:24.473912459 +0000
+@@ -174,6 +174,7 @@
+ #include "ps2_runtime_macros.h"
+ #include "runtime/gs/gs_frontend.h"
+ #include "runtime/gs/ps2_gs_pgs.h"
++#include "runtime/ps2_perf.h"
+ #include "runtime/ee_scheduler.h"
+ #include "ThreadNaming.h"
+ #include "Kernel/Stubs/Audio.h"
+@@ -705,6 +706,10 @@
+     }
+ }
+ 
++std::atomic<uint64_t> g_ps2xPerfVif1BusyUs{0};
++std::atomic<uint64_t> g_ps2xPerfEeWaitVif1Us{0};
++std::atomic<uint64_t> g_ps2xPerfPgsUs{0};
++
+ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint32_t &outHeight)
+ {
+     static uint64_t s_lastPresentationTick = std::numeric_limits<uint64_t>::max();
+@@ -2852,6 +2857,9 @@
+ 
+             }
+         });
++        static bool s_perfOverlay = false;
++        if (IsKeyPressed(KEY_F3))
++            s_perfOverlay = !s_perfOverlay;
+         if (IsKeyPressed(KEY_F2) && ps2x_pgs::available())
+         {
+             const bool on = !ps2x_pgs::presenting();
+@@ -3012,6 +3020,39 @@
+             dstWidth,
+             dstHeight};
+         DrawTexturePro(showPgs ? s_pgsTex : frameTex, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
++        {
++            // [perf] game speed, present rate and where the time goes; F3 shows it, run_log.txt gets it every 2 s.
++            static auto s_perfT0 = std::chrono::steady_clock::now();
++            static uint64_t s_perfTick0 = eeScheduler().currentVSyncTick();
++            static uint32_t s_perfFrames = 0u;
++            static char s_perfText[4][160] = {};
++            ++s_perfFrames;
++            const auto perfNow = std::chrono::steady_clock::now();
++            const double perfDt = std::chrono::duration<double>(perfNow - s_perfT0).count();
++            if (perfDt >= 2.0)
++            {
++                const uint64_t tick = eeScheduler().currentVSyncTick();
++                const double vps = static_cast<double>(tick - s_perfTick0) / perfDt;
++                const double us = perfDt * 1e6;
++                const double vu1 = 100.0 * static_cast<double>(g_ps2xPerfVif1BusyUs.exchange(0)) / us;
++                const double eeWait = 100.0 * static_cast<double>(g_ps2xPerfEeWaitVif1Us.exchange(0)) / us;
++                const double pgs = 100.0 * static_cast<double>(g_ps2xPerfPgsUs.exchange(0)) / us;
++                std::snprintf(s_perfText[0], sizeof(s_perfText[0]), "speed %.0f%% (%.1f of 59.94 vsyncs/s)  present %.1f fps", 100.0 * vps / 59.94, vps, s_perfFrames / perfDt);
++                std::snprintf(s_perfText[1], sizeof(s_perfText[1]), "VU1/VIF1 worker busy %.0f%%   game waiting on VU1 %.0f%%", vu1, eeWait);
++                std::snprintf(s_perfText[2], sizeof(s_perfText[2]), "GPU renderer (CPU side) %.0f%%   renderer: %s", pgs, ps2x_pgs::presenting() ? "paraLLEl-GS (F2)" : "software (F2)");
++                std::snprintf(s_perfText[3], sizeof(s_perfText[3]), "F3 hides this");
++                std::cout << "[perf] " << s_perfText[0] << " | " << s_perfText[1] << " | " << s_perfText[2] << std::endl;
++                s_perfT0 = perfNow;
++                s_perfTick0 = tick;
++                s_perfFrames = 0u;
++            }
++            if (s_perfOverlay)
++            {
++                DrawRectangle(8, 8, 620, 96, Color{0, 0, 0, 170});
++                for (int line = 0; line < 4; ++line)
++                    DrawText(s_perfText[line], 16, 14 + line * 22, 18, line == 3 ? GRAY : RAYWHITE);
++            }
++        }
+         if (m_debugUiInitialized && m_debugUiDrawCallback)
+         {
+             m_debugUiDrawCallback(*this, m_debugUiUserData);
+diff -ruN a/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp b/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
+--- a/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp	2026-11-28 19:45:24.439912457 +0000
++++ b/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp	2026-11-28 19:45:24.472912459 +0000
+@@ -1,5 +1,6 @@
+ // Based on Blackline Interactive implementation
+ #include "runtime/ps2_memory.h"
++#include "runtime/ps2_perf.h"
+ #include "runtime/ps2_vif1_async.h"
+ #include <atomic>
+ #include <condition_variable>
+@@ -823,7 +824,10 @@
+                         job = std::move(jobs.front());
+                         jobs.pop_front();
+                     }
+-                    job();
++                    {
++                        Ps2PerfTimer perf(g_ps2xPerfVif1BusyUs);
++                        job();
++                    }
+                     {
+                         std::lock_guard<std::mutex> lock(mutex);
+                         ++finished;
+@@ -888,6 +892,7 @@
+         if (!enabled() || Worker::tl_onWorker)
+             return;
+         Worker &w = worker();
++        Ps2PerfTimer perf(g_ps2xPerfEeWaitVif1Us);
+         std::unique_lock<std::mutex> lock(w.mutex);
+         w.idle.wait(lock, [&w]()
+                     { return w.finished == w.submitted; });
